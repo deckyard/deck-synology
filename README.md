@@ -15,6 +15,8 @@ updates, power, packages, services, scheduled tasks and Hyper Backup™.
 Container Manager™ deploys Compose projects and runs containers. `call` reaches any other API under `/webapi`,
 and DSM's numeric error codes come back as readable messages.
 
+This deck is part of [Deckyard](https://github.com/deckyard), community decks for [Jennifer](https://jennifer-lang.dev/).
+
 **Infrastructure as Code (IaC).** Users, groups, shared folders and their
 permissions, services, virtual machines and Compose projects can be
 provisioned from a Jennifer program kept in version control and reviewed like
