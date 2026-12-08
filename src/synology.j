@@ -65,7 +65,7 @@ export def const PAGE_SIZE as int init 1000;
  * @field deviceId {string} the trusted-device id that skips the 2-step code
  * @field deviceName {string} the device name the id was given for
  * @field apis {map of string to ApiInfo} the APIs found by `discover`
- * @field tls {http.TlsOptions} certificate checking
+ * @field tls {net.TLSOptions} certificate checking
  * @field timeoutMs {int} the idle timeout of each request; 0 for 30 s
  * @field retries {int} retries of a read answered 429 or 5xx
  * @field pollMs {int} the delay between checks of a background task; 0 for
@@ -81,7 +81,7 @@ export def struct Client {
     deviceId as string,
     deviceName as string,
     apis as map of string to ApiInfo,
-    tls as http.TlsOptions,
+    tls as net.TLSOptions,
     timeoutMs as int,
     retries as int,
     pollMs as int,
@@ -1085,7 +1085,7 @@ func checkWaited(c as Client, what as string, taskId as string, started as time.
  */
 func optionsFor(c as Client, readOnly as bool) {
     def o as http.Options;
-    $o.tls = $c.tls;
+    $o.tlsOptions = $c.tls;
     $o.timeoutMs = $c.timeoutMs;
     if ($readOnly) {
         $o.maxRetries = $c.retries;
@@ -4332,17 +4332,14 @@ func items(v as json.Value, ptr as string) {
 # httpOptions is the http.Options a positional timeout, body cap and TLS
 # setting stand for: a timeout of 0 means no idle timeout, as it did for the
 # positional calls.
-func httpOptions(timeoutMs as int, maxBytes as int, tls as http.TlsOptions) {
+func httpOptions(timeoutMs as int, maxBytes as int, tls as net.TLSOptions) {
     def o as http.Options;
     $o.timeoutMs = $timeoutMs;
     if ($timeoutMs == 0) {
         $o.timeoutMs = math.MAX_INT;
     }
     $o.maxBytes = $maxBytes;
-    def t as net.TLSOptions;
-    $t.skipVerify = $tls.skipVerify;
-    $t.caCert = $tls.caCert;
-    $o.tlsOptions = $t;
+    $o.tlsOptions = $tls;
     return $o;
 }
 

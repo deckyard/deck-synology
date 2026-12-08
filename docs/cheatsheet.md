@@ -48,7 +48,7 @@ a `net.NetError` (kind `"net"`).
 | `deviceId as string` | trusted-device id from `loginOtp` |
 | `deviceName as string` | the device name that id was given for |
 | `apis as map of string to ApiInfo` | the APIs `discover` found |
-| `tls as http.TlsOptions` | certificate checking |
+| `tls as net.TLSOptions` | certificate checking |
 | `timeoutMs as int` | idle timeout per request; 0 for 30 s |
 | `retries as int` | retries of a read answered 429 or 5xx |
 | `pollMs as int` | interval of a background task's status checks; 0 for 1 s |
