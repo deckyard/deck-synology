@@ -1,6 +1,3 @@
-<!-- SPDX-License-Identifier: LGPL-3.0-only -->
-<!-- SPDX-FileCopyrightText: Copyright (C) 2026 mplx <mplx@jennifer-lang.dev> -->
-
 # Design
 
 ## Scope
@@ -39,8 +36,9 @@ Not in scope:
 - **Request shape.** Every call is a form POST to `/webapi/<cgi>` with the
   session id as `_sid` and the CSRF token as `X-SYNO-TOKEN`. An API whose
   `requestFormat` is `JSON` gets each parameter value JSON-encoded; a string
-  that already parses as JSON is sent as is, so a numeric-looking string
-  parameter must be encoded by the verb.
+  that already parses as JSON is sent as is. The verbs mark what is always a
+  string (names, passwords, tags, a Compose file) with `text`, so the user
+  `2024` does not become a number.
 - **Validate before sending.** Paths must start with `/<share>` and contain no
   empty, `.` or `..` segment and no control character; names, VMM labels
   (no `,` or `\`, rather than escapes the deck cannot verify), container,
@@ -73,10 +71,13 @@ Not in scope:
   `status` is the HTTP status of a non-2xx reply, `code` DSM's error code,
   both 0 when absent. The message carries DSM's code translated to text
   (common codes, and the Auth, File Station and VMM tables for codes from
-  400 up), with per-path `error.errors` entries, and "log in again" for an
+  400 up), with per-path `error.errors` entries (a failed File Station task
+  carries the code of its first entry), and "log in again" for an
   expired or invalid session.
 - A reached cap (`download`'s `maxBytes`, an `http` body cap) is kind
-  `"limit"`, message `synology: <API> <method>: ...`.
+  `"limit"`, message `synology: <API> <method>: ...`. An idle timeout
+  (`"timeout"`), a reply cut short (`"closed"`) and a cancelled task
+  (`"cancelled"`) keep their kind the same way.
 - A background task still running after the wait limit is kind `"timeout"`.
 - A transport failure (refused, reset, unreachable, DNS, TLS, a close
   before any reply) is the `http` module's `net.NetError`, kind `"net"`,
@@ -88,7 +89,8 @@ Not in scope:
 ## Security and limits
 
 - HTTPS by default. A bare host or `host:port` becomes `https://`; an explicit
-  URL is taken as given. A NAS usually presents a self-signed certificate:
+  URL is taken as given, but a user, `?`, `#`, a space or another scheme is
+  refused. A NAS usually presents a self-signed certificate:
   `withCaCert` trusts it, `withInsecure` turns verification off (still
   encrypted, no longer authenticated).
 - Each request has an idle timeout (`withTimeout`, 30 s by default).
@@ -103,7 +105,7 @@ Not in scope:
 
 ## Testing and validation
 
-- `src/synology_test.j` (53 tests) is a white-box overlay against a loopback
+- `src/synology_test.j` is a white-box overlay against a loopback
   fake built on `httpd`: one canned reply per request in order, with each
   request's method, path, query, form fields, token header and body recorded.
   A canned DSM 7 `SYNO.API.Info` answer seeds logged-in test clients.
@@ -121,8 +123,8 @@ Not in scope:
 
 ## Dependencies on the interpreter
 
-- Floor `jennifer >=0.28.0` (the calls 0.29.0 removes are replaced by their 0.28.0 forms); the default binary only. The UTF-8 codecs of
-  `encoding.encode` / `decode` and `strings.replicate` arrived in 0.27.0.
+- Floor `jennifer >=0.29.0`, for declared return types on the exported
+  functions and `http.sendBytes`; the default binary only.
 - The bundled `http` (send, raw and byte bodies, retries, TLS options),
   `multipart` and `uri` modules, and the `httpd` library in the tests.
 - Thrown structs classified by kind (`jennifer` `6abf345`, the error-struct
