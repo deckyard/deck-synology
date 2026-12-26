@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <mplx@jennifer-lang.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * White-box tests for synology: jennifer test src/synology_test.j
@@ -40,8 +40,7 @@ def struct Fake {
 };
 
 /**
- * The query parameters the deck puts in a URL. Not `httpd.rawQuery`: 0.25.0
- * does not have it.
+ * The query parameters the deck puts in a URL.
  *
  * @param req {httpd.Request} the request
  * @return {map of string to string} the parameters that are set
@@ -1637,6 +1636,30 @@ func testProjectsSortByName() {
     testing.assertEqual($all[1].name, "zeta");
 }
 
+# A server that takes the connection and never answers is a deadline, not a
+# refusal of DSM's.
+func testAnIdleTimeoutKeepsItsKind() {
+    def srv as net.Listener init net.listen("127.0.0.1:0");
+    def c as Client init client("http://" + net.address($srv));
+    $c.timeoutMs = 100;
+    try {
+        postForm($c, "entry.cgi", {"api": "SYNO.DSM.Info", "method": "getinfo"}, false);
+        missed();
+    } catch (e) {
+        testing.assertEqual($e.kind, "timeout");
+        testing.assertTrue(strings.startsWith($e.message, "synology: SYNO.DSM.Info getinfo: "));
+    }
+    net.close($srv);
+    for (def kind in ["closed", "cancelled"]) {
+        try {
+            failTransport("x", Error{kind: $kind, message: "m"});
+            missed();
+        } catch (e) {
+            testing.assertEqual($e.kind, $kind);
+        }
+    }
+}
+
 # A download over maxBytes is kind "limit", with the request in front of the
 # cause; a local check carries neither a status nor a code.
 func testDownloadCapAndLocalFailures() {
@@ -1709,5 +1732,138 @@ func testAnUnreachableHostIsANetError() {
     } catch (e) {
         testing.assertEqual($e.kind, "net");
         assertRefused($e);
+    }
+}
+
+# A name, password or tag that looks like a number or an object is still a
+# string to an API that takes JSON.
+func testNumericTextStaysText() {
+    def f as Fake init fake([ok('{}'), ok('{}'), ok("null"), ok('{"id":"1f"}'), ok("null")]);
+    def c as Client init session($f);
+    for (def api in ["SYNO.Core.User", "SYNO.Docker.Image", "SYNO.Docker.Project"]) {
+        $c.apis[$api].requestFormat = "JSON";
+    }
+    createUser($c, "2024", "12345678", "true", "");
+    setUserPassword($c, "ada", "null");
+    pullContainerImage($c, "library/nginx", "1.10");
+    createProject($c, "42", "/docker/web", '{"services":{}}');
+    # the plain form of an API without a request format
+    deleteGuest($c, "101");
+    def seen as list of Seen init finish($f);
+    testing.assertEqual(formOf($seen[0], "name"), '"2024"');
+    testing.assertEqual(formOf($seen[0], "password"), '"12345678"');
+    testing.assertEqual(formOf($seen[0], "description"), '"true"');
+    testing.assertEqual(formOf($seen[1], "password"), '"null"');
+    testing.assertEqual(formOf($seen[2], "tag"), '"1.10"');
+    testing.assertEqual(formOf($seen[3], "name"), '"42"');
+    testing.assertEqual(formOf($seen[3], "content"), json.encode('{"services":{}}'));
+    testing.assertEqual(formOf($seen[4], "guest_name"), "101");
+    try {
+        call($c, "SYNO.Core.User", 0, "get", {"name": "\u0001x"});
+        missed();
+    } catch (e) {
+        testing.assertContains(messageOf($e), "starts with a control character");
+    }
+}
+
+func testAFailedTaskCarriesItsCode() {
+    def f as Fake init fake([
+        ok('{"taskid":"t1"}'),
+        ok('{"finished":true,"errors":[{"code":1002,"path":"/backup/a"}]}')
+    ]);
+    try {
+        copy(session($f), "/photo/a", "/backup", false);
+        missed();
+    } catch (e) {
+        testing.assertContains(messageOf($e), "an error occurred at the destination (code 1002)");
+        testing.assertEqual($e.code, 1002);
+    }
+    finish($f);
+}
+
+func testIntegersOutsideInt64() {
+    def d as json.Value init json.decode('{"n":92233720368547758070,"f":1e300}');
+    testing.assertEqual(number($d, "/n"), 0);
+    testing.assertEqual(field($d, "/n"), "92233720368547758070");
+    testing.assertEqual(number($d, "/f"), 0);
+}
+
+func testADeepReplyIsALimit() {
+    def deep as string init strings.replicate("[", 100000) + strings.replicate("]", 100000);
+    def f as Fake init fake([ok($deep)]);
+    try {
+        info(session($f));
+        missed();
+    } catch (e) {
+        testing.assertEqual($e.kind, "limit");
+        testing.assertContains($e.message, "synology: SYNO.DSM.Info getinfo: ");
+    }
+    finish($f);
+}
+
+/**
+ * Answer requests with a body that is not UTF-8.
+ *
+ * @param srv {httpd.Server} the listening server
+ * @param statuses {list of int} the status of each answer
+ */
+func serveBytes(srv as httpd.Server, statuses as list of int) {
+    def junk as bytes;
+    for (def b in [255, 254, 60]) {
+        $junk[] = $b;
+    }
+    for (def status in $statuses) {
+        def req as httpd.Request init httpd.accept($srv);
+        httpd.setHeader($req, "Content-Type", "application/json");
+        httpd.respond($req, $status, $junk);
+    }
+}
+
+# A proxy's error page in another charset keeps the HTTP status.
+func testARefusalNotUtf8KeepsTheStatus() {
+    def srv as httpd.Server init httpd.listen("127.0.0.1:0");
+    def t as task of null init spawn {
+        serveBytes($srv, [502, 503, 200, 200]);
+    };
+    def unused as Fake init fake([]);
+    def c as Client init session($unused);
+    finish($unused);
+    $c.url = "http://" + httpd.address($srv);
+    def data as bytes init encoding.encode("utf-8", "x");
+    for (def want in [502, 503, 0, 0]) {
+        try {
+            if ($want == 503) {
+                upload($c, "/photo", "a.txt", $data, false);
+            } elseif ($want == 502) {
+                info($c);
+            } else {
+                download($c, "/photo/a.json", 0);
+            }
+            missed();
+        } catch (e) {
+            messageOf($e);
+            testing.assertEqual($e.status, $want);
+        }
+    }
+    task.wait($t);
+    httpd.shutdown($srv);
+}
+
+func testAMalformedHostIsRefused() {
+    for (def bad in [
+        "http://localhost:hunter2@nas.example.com",
+        "https://me:hun/ter2@nas",
+        "nas example",
+        "https://nas?a=1",
+        "https://nas#x",
+        "ftp://nas",
+        "https:///webapi"
+    ]) {
+        try {
+            client($bad);
+            missed();
+        } catch (e) {
+            testing.assertFalse(strings.contains(messageOf($e), "ter2"));
+        }
     }
 }

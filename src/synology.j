@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <mplx@jennifer-lang.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 # pragma-jennifer-capability: net
 
 /**
@@ -745,9 +745,11 @@ def const FILE_ERRORS as map of string to string init {
  * one, so its fields are safe to read once the kind matches.
  *
  * @field kind {string} always `"synology"` (`ERROR_KIND`)
- * @field message {string} `synology: ` and what failed, e.g. `SYNO.FileStation.List getinfo: no such file or directory (code 408)`
+ * @field message {string} `synology: ` and what failed, e.g. `SYNO.FileStation.List getinfo: no
+ *   such file or directory (code 408)`
  * @field status {int} the HTTP status of a reply that was not 2xx; 0 otherwise
- * @field code {int} DSM's error code (`error.code`, or the entry's code for a File Station entry); 0 when DSM gave none
+ * @field code {int} DSM's error code (`error.code`, or the entry's code for a File Station entry);
+ *   0 when DSM gave none
  */
 export def struct SynologyError {
     kind as string,
@@ -770,14 +772,15 @@ func failWith(message as string, status as int, code as int) {
     };
 }
 
-# failTransport throws the error of a request that got no usable answer: a
-# reached cap (a `maxBytes` or `http` body cap) stays kind "limit", anything
-# else is a SynologyError; the message is `synology: <what>: <cause>` either way.
+# failTransport throws the error of a request that got no usable answer: the
+# kinds every library shares stay as they are (a reached cap "limit", an idle
+# timeout "timeout", a reply cut short "closed", "cancelled"), anything else is
+# a SynologyError; the message is `synology: <what>: <cause>` either way.
 # A net.NetError never gets here: the callers pass kind "net" on first, as a
 # struct is not accepted where `Error` is declared.
 func failTransport(what as string, e as Error) {
-    if ($e.kind == "limit") {
-        throw Error{kind: "limit", message: "synology: " + $what + ": " + $e.message};
+    if (lists.contains(["limit", "timeout", "closed", "cancelled"], $e.kind)) {
+        throw Error{kind: $e.kind, message: "synology: " + $what + ": " + $e.message};
     }
     fail($what + ": " + $e.message);
 }
@@ -833,6 +836,23 @@ func statusLine(status as int, reason as string) {
 }
 
 /**
+ * A caller's URL as an error message quotes it: without a user and password.
+ *
+ * @param url {string} the URL
+ * @return {string} the text in double quotes
+ */
+func shownUrl(url as string) {
+    if (not strings.contains($url, "@")) {
+        return shown($url);
+    }
+    def scheme as string init "";
+    if (strings.contains($url, "://")) {
+        $scheme = $url[..strings.indexOf($url, "://") + 3];
+    }
+    return shown($scheme + "...@" + $url[strings.lastIndexOf($url, "@") + 1..]);
+}
+
+/**
  * The base URL for a host name or URL. A bare host gets `https://` and port
  * 5001; a trailing slash and a trailing `/webapi` are dropped.
  *
@@ -843,6 +863,13 @@ func baseUrl(address as string) {
     def url as string init strings.trim($address);
     if ($url == "") {
         fail("the host is empty");
+    }
+    if (regex.matches("[\\s\\x00-\\x1f\\x7f?#@]", $url)) {
+        fail("the host holds a space, a control character, ?, # or a user: " + shownUrl($url));
+    }
+    if (strings.contains($url, "://") and
+        not regex.matches("^https?://[^/]", strings.lower($url))) {
+        fail("the host is not an http:// or https:// URL: " + shownUrl($url));
     }
     while (strings.endsWith($url, "/")) {
         $url = $url[..len($url) - 1];
@@ -872,11 +899,12 @@ func baseUrl(address as string) {
  * @param address {string} host name, `host:port` or a full `https://` URL
  * @return {Client} the client; full certificate checking, session
  *   `FileStation`, 1 s task polling
- * @throws {SynologyError} kind `"synology"` when the address is empty
+ * @throws {SynologyError} kind `"synology"` when the address is empty, not http(s), or
+ *   holds a space, a control character, `?`, `#` or a user
  * @example
  *   def c as synology.Client init synology.client("nas.example.com");
  */
-export func client(address as string) {
+export func client(address as string) as Client {
     def c as Client;
     $c.url = baseUrl($address);
     $c.sessionName = "FileStation";
@@ -892,7 +920,7 @@ export func client(address as string) {
  * @param pem {bytes} the certificate
  * @return {Client} the changed copy
  */
-export func withCaCert(c as Client, pem as bytes) {
+export func withCaCert(c as Client, pem as bytes) as Client {
     $c.tls.caCert = $pem;
     $c.tls.skipVerify = false;
     return $c;
@@ -905,7 +933,7 @@ export func withCaCert(c as Client, pem as bytes) {
  * @param c {Client} the client
  * @return {Client} the changed copy
  */
-export func withInsecure(c as Client) {
+export func withInsecure(c as Client) as Client {
     $c.tls.skipVerify = true;
     return $c;
 }
@@ -917,7 +945,7 @@ export func withInsecure(c as Client) {
  * @param ms {int} milliseconds; 0 for the default, 30 s
  * @return {Client} the changed copy
  */
-export func withTimeout(c as Client, ms as int) {
+export func withTimeout(c as Client, ms as int) as Client {
     $c.timeoutMs = $ms;
     return $c;
 }
@@ -930,7 +958,7 @@ export func withTimeout(c as Client, ms as int) {
  * @param n {int} retries, 0 for none
  * @return {Client} the changed copy
  */
-export func withRetries(c as Client, n as int) {
+export func withRetries(c as Client, n as int) as Client {
     $c.retries = $n;
     return $c;
 }
@@ -943,7 +971,7 @@ export func withRetries(c as Client, n as int) {
  * @param ms {int} milliseconds between checks; 0 for 1 s
  * @return {Client} the changed copy
  */
-export func withPollInterval(c as Client, ms as int) {
+export func withPollInterval(c as Client, ms as int) as Client {
     $c.pollMs = $ms;
     return $c;
 }
@@ -957,7 +985,7 @@ export func withPollInterval(c as Client, ms as int) {
  * @param ms {int} milliseconds; 0 for the default, 1 hour
  * @return {Client} the changed copy
  */
-export func withWaitTimeout(c as Client, ms as int) {
+export func withWaitTimeout(c as Client, ms as int) as Client {
     $c.waitTimeoutMs = $ms;
     return $c;
 }
@@ -971,7 +999,7 @@ export func withWaitTimeout(c as Client, ms as int) {
  * @return {Client} the changed copy
  * @throws {SynologyError} kind `"synology"` on another character
  */
-export func withSessionName(c as Client, name as string) {
+export func withSessionName(c as Client, name as string) as Client {
     if (not regex.matches("^[A-Za-z0-9_.-]+$", $name)) {
         fail("a session name is letters, digits, _, . and -, got " + shown($name));
     }
@@ -988,7 +1016,7 @@ export func withSessionName(c as Client, name as string) {
  * @return {Client} the changed copy
  * @throws {SynologyError} kind `"synology"` when either holds control characters
  */
-export func withSession(c as Client, sid as string, synoToken as string) {
+export func withSession(c as Client, sid as string, synoToken as string) as Client {
     if (regex.matches("[\\x00-\\x1f\\x7f]", $sid + $synoToken)) {
         fail("a session id and token hold no control characters");
     }
@@ -1007,7 +1035,7 @@ export func withSession(c as Client, sid as string, synoToken as string) {
  * @param deviceName {string} the device name `loginOtp` was given
  * @return {Client} the changed copy
  */
-export func withDeviceId(c as Client, deviceId as string, deviceName as string) {
+export func withDeviceId(c as Client, deviceId as string, deviceName as string) as Client {
     $c.deviceId = $deviceId;
     $c.deviceName = $deviceName;
     return $c;
@@ -1123,13 +1151,13 @@ func postForm(c as Client, cgi as string, form as map of string to string, readO
     def what as string init $form["api"] + " " + $form["method"];
     def headers as map of string to string init requestHeaders($c);
     $headers["Content-Type"] = "application/x-www-form-urlencoded";
-    def r as http.Response;
+    def r as http.BytesResponse;
     try {
-        $r = http.send(
+        $r = http.sendBytes(
             "POST",
             $c.url + "/webapi/" + $cgi,
             $headers,
-            uri.buildQuery($form),
+            encoding.encode("utf-8", uri.buildQuery($form)),
             optionsFor($c, $readOnly));
     } catch (e) {
         # a transport failure goes on as the net.NetError it is, fields intact
@@ -1141,7 +1169,7 @@ func postForm(c as Client, cgi as string, form as map of string to string, readO
     if ($r.status < 200 or $r.status >= 300) {
         failWith($what + ": " + statusLine($r.status, $r.statusText), $r.status, 0);
     }
-    return decodeReply($r.body, $what);
+    return decodeReply(textResponse($r, $what).body, $what);
 }
 
 /**
@@ -1156,6 +1184,10 @@ func decodeReply(body as string, what as string) {
     try {
         $doc = json.decode($body);
     } catch (e) {
+        # nested past the decoder's cap: kind "limit"
+        if ($e.kind == "limit") {
+            failTransport($what, $e);
+        }
         fail($what + ": the reply is not JSON");
     }
     if (kindAt($doc, "/success") != "bool") {
@@ -1309,7 +1341,7 @@ func queryApis(c as Client, query as string) {
  * @return {Client} the copy that knows them
  * @throws {SynologyError} kind `"synology"` when the host does not answer as DSM
  */
-export func discover(c as Client) {
+export func discover(c as Client) as Client {
     $c.apis = queryApis($c, KNOWN_APIS);
     if (not maps.has($c.apis, "SYNO.API.Auth")) {
         fail("the host lists no SYNO.API.Auth; is it DSM?");
@@ -1326,7 +1358,7 @@ export func discover(c as Client) {
  * @return {ApiInfo} the API
  * @throws {SynologyError} kind `"synology"` when the host does not have it
  */
-export func apiInfo(c as Client, api as string) {
+export func apiInfo(c as Client, api as string) as ApiInfo {
     if (maps.has($c.apis, $api)) {
         return $c.apis[$api];
     }
@@ -1363,6 +1395,33 @@ func versionFor(spec as ApiInfo, wanted as int, lowest as int) {
     return $v;
 }
 
+# What `text` puts in front of a value.
+def const TEXT_MARK as string init "\u0001";
+
+/**
+ * A parameter that is a string whatever it looks like: an API that takes
+ * JSON gets `"123"` for the user name 123, not the number.
+ *
+ * @param value {string} the value
+ * @return {string} the value, marked for `send`
+ */
+func text(value as string) {
+    return TEXT_MARK + $value;
+}
+
+/**
+ * A parameter without the mark of `text`.
+ *
+ * @param value {string} the value
+ * @return {string} the plain value
+ */
+func unmarked(value as string) {
+    if (strings.startsWith($value, TEXT_MARK)) {
+        return $value[len(TEXT_MARK)..];
+    }
+    return $value;
+}
+
 /**
  * Parameters for an API whose `requestFormat` is `JSON`: each value JSON.
  * A value that already is JSON (a number, `true`, a list, an object, a
@@ -1375,11 +1434,15 @@ func jsonValues(params as map of string to string) {
     def out as map of string to string init {};
     for (def key in maps.keys($params)) {
         def value as string init $params[$key];
-        def isJson as bool init true;
-        try {
-            json.decode($value);
-        } catch (e) {
-            $isJson = false;
+        def isJson as bool init not strings.startsWith($value, TEXT_MARK);
+        if ($isJson) {
+            try {
+                json.decode($value);
+            } catch (e) {
+                $isJson = false;
+            }
+        } else {
+            $value = unmarked($value);
         }
         if ($isJson) {
             $out[$key] = $value;
@@ -1411,6 +1474,10 @@ func send(
     def form as map of string to string init $params;
     if ($spec.requestFormat == "JSON") {
         $form = jsonValues($params);
+    } else {
+        for (def key in maps.keys($params)) {
+            $form[$key] = unmarked($params[$key]);
+        }
     }
     $form["api"] = $spec.name;
     $form["version"] = convert.toString($version);
@@ -1467,7 +1534,7 @@ export func call(
     api as string,
     version as int,
     method as string,
-    params as map of string to string) {
+    params as map of string to string) as json.Value {
     def spec as ApiInfo init apiInfo($c, $api);
     def v as int init $version;
     if ($v == 0) {
@@ -1477,6 +1544,11 @@ export func call(
         fail(
             $api + ": the host speaks versions " + convert.toString($spec.minVersion) +
                 " to " + convert.toString($spec.maxVersion) + ", not " + convert.toString($v));
+    }
+    for (def key in maps.keys($params)) {
+        if (strings.startsWith($params[$key], TEXT_MARK)) {
+            fail("the parameter " + shown($key) + " starts with a control character");
+        }
     }
     def doc as json.Value init send($c, $spec, $v, $method, $params, false);
     return dataOf($doc, $api, $api + " " + $method);
@@ -1503,15 +1575,15 @@ func authenticate(
     $c.sid = "";
     $c.synoToken = "";
     def params as map of string to string init $extra;
-    $params["account"] = $account;
-    $params["passwd"] = $password;
-    $params["session"] = $c.sessionName;
+    $params["account"] = text($account);
+    $params["passwd"] = text($password);
+    $params["session"] = text($c.sessionName);
     $params["format"] = "sid";
     $params["enable_syno_token"] = "yes";
     if ($c.deviceId != "" and not maps.has($params, "otp_code")) {
-        $params["device_id"] = $c.deviceId;
+        $params["device_id"] = text($c.deviceId);
         if ($c.deviceName != "") {
-            $params["device_name"] = $c.deviceName;
+            $params["device_name"] = text($c.deviceName);
         }
     }
     def data as json.Value;
@@ -1560,7 +1632,7 @@ func finishLogin(c as Client, data as json.Value) {
  * @return {Client} the copy holding the token
  * @throws {SynologyError} kind `"synology"` when the session is gone, or as `call`
  */
-export func refreshToken(c as Client) {
+export func refreshToken(c as Client) as Client {
     def d as json.Value init request($c, "SYNO.API.Auth", 6, 6, "token", {}, true);
     def token as string init field($d, "/synotoken");
     if ($token == "") {
@@ -1581,7 +1653,7 @@ export func refreshToken(c as Client) {
  * @example
  *   $c = synology.login($c, "backup", "secret");
  */
-export func login(c as Client, account as string, password as string) {
+export func login(c as Client, account as string, password as string) as Client {
     return authenticate($c, $account, $password, {});
 }
 
@@ -1603,11 +1675,11 @@ export func loginOtp(
     account as string,
     password as string,
     code as string,
-    deviceName as string) {
-    def extra as map of string to string init {"otp_code": strings.trim($code)};
+    deviceName as string) as Client {
+    def extra as map of string to string init {"otp_code": text(strings.trim($code))};
     if ($deviceName != "") {
         $extra["enable_device_token"] = "yes";
-        $extra["device_name"] = $deviceName;
+        $extra["device_name"] = text($deviceName);
         $c.deviceName = $deviceName;
     }
     return authenticate($c, $account, $password, $extra);
@@ -1620,11 +1692,11 @@ export func loginOtp(
  * @return {Client} the copy without a session
  * @throws {SynologyError} kind `"synology"` when DSM refuses
  */
-export func logout(c as Client) {
+export func logout(c as Client) as Client {
     if ($c.sid == "") {
         return $c;
     }
-    request($c, "SYNO.API.Auth", 6, 1, "logout", {"session": $c.sessionName}, false);
+    request($c, "SYNO.API.Auth", 6, 1, "logout", {"session": text($c.sessionName)}, false);
     $c.sid = "";
     $c.synoToken = "";
     return $c;
@@ -1637,7 +1709,7 @@ export func logout(c as Client) {
  * @return {SystemInfo} the summary
  * @throws {SynologyError} kind `"synology"` as `call`
  */
-export func info(c as Client) {
+export func info(c as Client) as SystemInfo {
     def d as json.Value init request($c, "SYNO.DSM.Info", 2, 1, "getinfo", {}, true);
     return SystemInfo{
         model: field($d, "/model"),
@@ -1732,7 +1804,7 @@ func fileFrom(d as json.Value, p as string) {
  * @return {list of Share} the shares
  * @throws {SynologyError} kind `"synology"` as `call`
  */
-export func shares(c as Client) {
+export func shares(c as Client) as list of Share {
     def out as list of Share init [];
     def offset as int init 0;
     def more as bool init true;
@@ -1778,7 +1850,7 @@ export func shares(c as Client) {
  *       io.printf("%s\n", $f.path);
  *   }
  */
-export func files(c as Client, folder as string) {
+export func files(c as Client, folder as string) as list of File {
     def path as string init checkPath($folder);
     def out as list of File init [];
     def offset as int init 0;
@@ -1846,7 +1918,7 @@ func entryCode(doc as json.Value) {
  * @return {File} the entry
  * @throws {SynologyError} kind `"synology"` when it does not exist or as `call`
  */
-export func stat(c as Client, path as string) {
+export func stat(c as Client, path as string) as File {
     def p as string init checkPath($path);
     def doc as json.Value init getinfo($c, $p);
     def d as json.Value init dataOf($doc, "SYNO.FileStation.List", "SYNO.FileStation.List getinfo");
@@ -1871,7 +1943,7 @@ export func stat(c as Client, path as string) {
  * @return {bool} whether it exists
  * @throws {SynologyError} kind `"synology"` on a bad path or any other failure
  */
-export func exists(c as Client, path as string) {
+export func exists(c as Client, path as string) as bool {
     def p as string init checkPath($path);
     def doc as json.Value init getinfo($c, $p);
     if (not json.asBool($doc, "/success")) {
@@ -1903,7 +1975,7 @@ export func exists(c as Client, path as string) {
  * @return {File} the folder
  * @throws {SynologyError} kind `"synology"` on a bad path or when DSM refuses
  */
-export func mkdir(c as Client, path as string, parents as bool) {
+export func mkdir(c as Client, path as string, parents as bool) as File {
     def p as string init checkPath($path);
     if (not strings.contains($p[1..], "/")) {
         fail("a shared folder is not created through File Station: " + $p);
@@ -1935,7 +2007,7 @@ export func mkdir(c as Client, path as string, parents as bool) {
  * @return {File} the renamed entry
  * @throws {SynologyError} kind `"synology"` on a bad path or name or when DSM refuses
  */
-export func rename(c as Client, path as string, name as string) {
+export func rename(c as Client, path as string, name as string) as File {
     def p as string init checkPath($path);
     checkName($name);
     def d as json.Value init request(
@@ -1976,11 +2048,17 @@ func waitFor(c as Client, spec as ApiInfo, version as int, taskId as string) {
     def d as json.Value init json.decode("null");
     def done as bool init false;
     while (not $done) {
-        def doc as json.Value init send($c, $spec, $version, "status", {"taskid": $taskId}, true);
+        def doc as json.Value init send(
+            $c,
+            $spec,
+            $version,
+            "status",
+            {"taskid": text($taskId)},
+            true);
         $d = dataOf($doc, $api, $api + " status");
         def entries as string init entriesText($d, "/errors", $api);
         if ($entries != "") {
-            fail($api + ": " + $entries);
+            failWith($api + ": " + $entries, 0, number($d, "/errors/0/code"));
         }
         $done = flag($d, "/finished");
         if (not $done) {
@@ -2019,7 +2097,7 @@ func runTask(c as Client, api as string, wanted as int, params as map of string 
  * @param path {string} what to delete
  * @throws {SynologyError} kind `"synology"` on a bad path or when DSM refuses
  */
-export func delete(c as Client, path as string) {
+export func delete(c as Client, path as string) as null {
     def p as string init checkPath($path);
     if (not strings.contains($p[1..], "/")) {
         fail("a shared folder is not deleted through File Station: " + $p);
@@ -2068,7 +2146,7 @@ func transfer(
  * @return {string} the path of the copy
  * @throws {SynologyError} kind `"synology"` on a bad path or when DSM refuses
  */
-export func copy(c as Client, path as string, folder as string, overwrite as bool) {
+export func copy(c as Client, path as string, folder as string, overwrite as bool) as string {
     return transfer($c, $path, $folder, $overwrite, false);
 }
 
@@ -2083,7 +2161,7 @@ export func copy(c as Client, path as string, folder as string, overwrite as boo
  * @return {string} the new path
  * @throws {SynologyError} kind `"synology"` on a bad path or when DSM refuses
  */
-export func move(c as Client, path as string, folder as string, overwrite as bool) {
+export func move(c as Client, path as string, folder as string, overwrite as bool) as string {
     return transfer($c, $path, $folder, $overwrite, true);
 }
 
@@ -2107,7 +2185,7 @@ export func upload(
     folder as string,
     name as string,
     data as bytes,
-    overwrite as bool) {
+    overwrite as bool) as string {
     def dest as string init checkPath($folder);
     checkName($name);
     def spec as ApiInfo init apiInfo($c, "SYNO.FileStation.Upload");
@@ -2152,14 +2230,14 @@ func postParts(
     def headers as map of string to string init requestHeaders($c);
     $headers["Content-Type"] = $built.contentType;
     def what as string init $spec.name + " " + $method;
-    def r as http.Response;
+    def r as http.BytesResponse;
     try {
-        $r = textResponse(http.sendBytes(
+        $r = http.sendBytes(
             "POST",
             $c.url + "/webapi/" + $spec.path + "?" + uri.buildQuery($query),
             $headers,
             $built.body,
-            httpOptions(idleMs($c), 0, $c.tls)));
+            httpOptions(idleMs($c), 0, $c.tls));
     } catch (e) {
         # a transport failure goes on as the net.NetError it is, fields intact
         if ($e.kind == "net") {
@@ -2170,7 +2248,7 @@ func postParts(
     if ($r.status < 200 or $r.status >= 300) {
         failWith($what + ": " + statusLine($r.status, $r.statusText), $r.status, 0);
     }
-    return dataOf(decodeReply($r.body, $what), $spec.name, $what);
+    return dataOf(decodeReply(textResponse($r, $what).body, $what), $spec.name, $what);
 }
 
 /**
@@ -2185,7 +2263,7 @@ func postParts(
  *   or when DSM refuses
  * @throws {Error} kind `"limit"` for a reply over `maxBytes`
  */
-export func download(c as Client, path as string, maxBytes as int) {
+export func download(c as Client, path as string, maxBytes as int) as bytes {
     def p as string init checkPath($path);
     def api as string init "SYNO.FileStation.Download";
     def spec as ApiInfo init apiInfo($c, $api);
@@ -2227,7 +2305,7 @@ export func download(c as Client, path as string, maxBytes as int) {
         $contentType = strings.lower($r.headers["content-type"]);
     }
     if (strings.startsWith($contentType, "application/json")) {
-        def doc as json.Value init decodeReply(encoding.decode("utf-8", $r.body), $what);
+        def doc as json.Value init decodeReply(textResponse($r, $what).body, $what);
         dataOf($doc, $api, $what);
     }
     return $r.body;
@@ -2334,7 +2412,7 @@ func guestFrom(d as json.Value, p as string) {
  *       io.printf("%s %s\n", $g.name, $g.status);
  *   }
  */
-export func guests(c as Client) {
+export func guests(c as Client) as list of Guest {
     def d as json.Value init vmm($c, "Guest", "list", {"additional": "true"}, true);
     def out as list of Guest init [];
     for (def p in items($d, "/guests")) {
@@ -2352,9 +2430,9 @@ export func guests(c as Client) {
  * @throws {SynologyError} kind `"synology"` when there is none of that name, or as
  *   `call`
  */
-export func guest(c as Client, name as string) {
+export func guest(c as Client, name as string) as Guest {
     def params as map of string to string init {
-        "guest_name": checkLabel($name, "virtual machine"),
+        "guest_name": text(checkLabel($name, "virtual machine")),
         "additional": "true"
     };
     return guestFrom(vmm($c, "Guest", "get", $params, true), "");
@@ -2385,7 +2463,7 @@ func waitVm(c as Client, what as string, start as json.Value) {
     def d as json.Value init json.decode("null");
     def done as bool init false;
     while (not $done) {
-        $d = vmm($c, "Task.Info", "get", {"task_id": $taskId}, true);
+        $d = vmm($c, "Task.Info", "get", {"task_id": text($taskId)}, true);
         $done = flag($d, "/finish");
         if (not $done) {
             checkWaited($c, $what, $taskId, $started);
@@ -2418,7 +2496,7 @@ func waitVm(c as Client, what as string, start as json.Value) {
  *   };
  *   synology.powerOnGuest($c, synology.createGuest($c, $spec).name);
  */
-export func createGuest(c as Client, spec as GuestSpec) {
+export func createGuest(c as Client, spec as GuestSpec) as Guest {
     checkLabel($spec.name, "virtual machine");
     checkLabel($spec.storage, "storage");
     if (len($spec.disks) == 0) {
@@ -2447,8 +2525,8 @@ export func createGuest(c as Client, spec as GuestSpec) {
         $nics = json.insert($nics, "/-", $entry);
     }
     def params as map of string to string init {
-        "guest_name": $spec.name,
-        "storage_name": $spec.storage,
+        "guest_name": text($spec.name),
+        "storage_name": text($spec.storage),
         "vdisks": json.encode($disks),
         "vnics": json.encode($nics)
     };
@@ -2473,7 +2551,7 @@ export func createGuest(c as Client, spec as GuestSpec) {
  */
 func setGuest(c as Client, name as string, changes as map of string to string) {
     def params as map of string to string init $changes;
-    $params["guest_name"] = checkLabel($name, "virtual machine");
+    $params["guest_name"] = text(checkLabel($name, "virtual machine"));
     vmm($c, "Guest", "set", $params, false);
 }
 
@@ -2487,7 +2565,7 @@ func setGuest(c as Client, name as string, changes as map of string to string) {
  * @param ramMb {int} memory in MiB; 0 to keep it
  * @throws {SynologyError} kind `"synology"` when Virtual Machine Manager refuses
  */
-export func resizeGuest(c as Client, name as string, vcpus as int, ramMb as int) {
+export func resizeGuest(c as Client, name as string, vcpus as int, ramMb as int) as null {
     def changes as map of string to string init {};
     if ($vcpus > 0) {
         $changes["vcpu_num"] = convert.toString($vcpus);
@@ -2510,8 +2588,8 @@ export func resizeGuest(c as Client, name as string, vcpus as int, ramMb as int)
  * @throws {SynologyError} kind `"synology"` on a bad name, or when the name is taken
  *   (code 403)
  */
-export func renameGuest(c as Client, name as string, newName as string) {
-    setGuest($c, $name, {"new_guest_name": checkLabel($newName, "virtual machine")});
+export func renameGuest(c as Client, name as string, newName as string) as null {
+    setGuest($c, $name, {"new_guest_name": text(checkLabel($newName, "virtual machine"))});
 }
 
 /**
@@ -2523,7 +2601,7 @@ export func renameGuest(c as Client, name as string, newName as string) {
  * @throws {SynologyError} kind `"synology"` on another mode, or when Virtual Machine
  *   Manager refuses
  */
-export func setAutorun(c as Client, name as string, mode as string) {
+export func setAutorun(c as Client, name as string, mode as string) as null {
     def modes as list of string init ["off", "last", "on"];
     def i as int init lists.indexOf($modes, $mode);
     if ($i < 0) {
@@ -2540,8 +2618,8 @@ export func setAutorun(c as Client, name as string, mode as string) {
  * @throws {SynologyError} kind `"synology"` when it is running (code 904), or as
  *   `call`
  */
-export func deleteGuest(c as Client, name as string) {
-    vmm($c, "Guest", "delete", {"guest_name": checkLabel($name, "virtual machine")}, false);
+export func deleteGuest(c as Client, name as string) as null {
+    vmm($c, "Guest", "delete", {"guest_name": text(checkLabel($name, "virtual machine"))}, false);
 }
 
 /**
@@ -2552,8 +2630,13 @@ export func deleteGuest(c as Client, name as string) {
  * @throws {SynologyError} kind `"synology"` when the host lacks CPU or memory (codes
  *   902, 903), or as `call`
  */
-export func powerOnGuest(c as Client, name as string) {
-    vmm($c, "Guest.Action", "poweron", {"guest_name": checkLabel($name, "virtual machine")}, false);
+export func powerOnGuest(c as Client, name as string) as null {
+    vmm(
+        $c,
+        "Guest.Action",
+        "poweron",
+        {"guest_name": text(checkLabel($name, "virtual machine"))},
+        false);
 }
 
 /**
@@ -2564,12 +2647,12 @@ export func powerOnGuest(c as Client, name as string) {
  * @param name {string} its name
  * @throws {SynologyError} kind `"synology"` as `call`
  */
-export func shutdownGuest(c as Client, name as string) {
+export func shutdownGuest(c as Client, name as string) as null {
     vmm(
         $c,
         "Guest.Action",
         "shutdown",
-        {"guest_name": checkLabel($name, "virtual machine")},
+        {"guest_name": text(checkLabel($name, "virtual machine"))},
         false);
 }
 
@@ -2580,12 +2663,12 @@ export func shutdownGuest(c as Client, name as string) {
  * @param name {string} its name
  * @throws {SynologyError} kind `"synology"` as `call`
  */
-export func powerOffGuest(c as Client, name as string) {
+export func powerOffGuest(c as Client, name as string) as null {
     vmm(
         $c,
         "Guest.Action",
         "poweroff",
-        {"guest_name": checkLabel($name, "virtual machine")},
+        {"guest_name": text(checkLabel($name, "virtual machine"))},
         false);
 }
 
@@ -2596,7 +2679,7 @@ export func powerOffGuest(c as Client, name as string) {
  * @return {list of VmHost} the hosts
  * @throws {SynologyError} kind `"synology"` as `call`
  */
-export func vmHosts(c as Client) {
+export func vmHosts(c as Client) as list of VmHost {
     def d as json.Value init vmm($c, "Host", "list", {}, true);
     def out as list of VmHost init [];
     for (def p in items($d, "/hosts")) {
@@ -2620,7 +2703,7 @@ export func vmHosts(c as Client) {
  * @return {list of VmStorage} the storages
  * @throws {SynologyError} kind `"synology"` as `call`
  */
-export func vmStorages(c as Client) {
+export func vmStorages(c as Client) as list of VmStorage {
     def d as json.Value init vmm($c, "Storage", "list", {}, true);
     def out as list of VmStorage init [];
     for (def p in items($d, "/storages")) {
@@ -2645,7 +2728,7 @@ export func vmStorages(c as Client) {
  * @return {list of VmNetwork} the networks
  * @throws {SynologyError} kind `"synology"` as `call`
  */
-export func vmNetworks(c as Client) {
+export func vmNetworks(c as Client) as list of VmNetwork {
     def d as json.Value init vmm($c, "Network", "list", {}, true);
     def out as list of VmNetwork init [];
     for (def p in items($d, "/networks")) {
@@ -2664,7 +2747,7 @@ export func vmNetworks(c as Client) {
  * @return {list of VmImage} the images
  * @throws {SynologyError} kind `"synology"` as `call`
  */
-export func vmImages(c as Client) {
+export func vmImages(c as Client) as list of VmImage {
     def d as json.Value init vmm($c, "Guest.Image", "list", {}, true);
     def out as list of VmImage init [];
     for (def p in items($d, "/images")) {
@@ -2700,7 +2783,7 @@ export func createImage(
     name as string,
     type as string,
     file as string,
-    storages as list of string) {
+    storages as list of string) as string {
     checkLabel($name, "image");
     if (not lists.contains(["disk", "vdsm", "iso"], $type)) {
         fail("an image type is disk, vdsm or iso, got " + shown($type));
@@ -2713,7 +2796,7 @@ export func createImage(
         checkLabel($s, "storage");
     }
     def params as map of string to string init {
-        "image_name": $name,
+        "image_name": text($name),
         "type": $type,
         "ds_file_path": $path,
         "storage_names": json.encode($storages)
@@ -2735,8 +2818,8 @@ export func createImage(
  * @param name {string} the image's name
  * @throws {SynologyError} kind `"synology"` as `call`
  */
-export func deleteImage(c as Client, name as string) {
-    vmm($c, "Guest.Image", "delete", {"image_name": checkLabel($name, "image")}, false);
+export func deleteImage(c as Client, name as string) as null {
+    vmm($c, "Guest.Image", "delete", {"image_name": text(checkLabel($name, "image"))}, false);
 }
 
 /**
@@ -2821,7 +2904,7 @@ def const USER_FIELDS as list of string init ["description", "email", "expired"]
  * @return {list of User} the accounts, by name
  * @throws {SynologyError} kind `"synology"` when the account may not, or as `call`
  */
-export func users(c as Client) {
+export func users(c as Client) as list of User {
     def params as map of string to string init {
         "type": "local",
         "offset": "0",
@@ -2846,10 +2929,10 @@ export func users(c as Client) {
  * @return {User} the account
  * @throws {SynologyError} kind `"synology"` when there is none, or as `call`
  */
-export func user(c as Client, name as string) {
+export func user(c as Client, name as string) as User {
     def params as map of string to string init {
         "type": "local",
-        "name": checkLabel($name, "user"),
+        "name": text(checkLabel($name, "user")),
         "additional": json.encode(USER_FIELDS)
     };
     def d as json.Value init core($c, "SYNO.Core.User", "get", $params, true);
@@ -2877,17 +2960,17 @@ export func createUser(
     name as string,
     password as string,
     description as string,
-    email as string) {
+    email as string) as User {
     checkLabel($name, "user");
     if ($password == "") {
         fail("an account needs a password");
     }
-    def params as map of string to string init {"name": $name, "password": $password};
+    def params as map of string to string init {"name": text($name), "password": text($password)};
     if ($description != "") {
-        $params["description"] = $description;
+        $params["description"] = text($description);
     }
     if ($email != "") {
-        $params["email"] = $email;
+        $params["email"] = text($email);
     }
     def d as json.Value init core($c, "SYNO.Core.User", "create", $params, false);
     return User{
@@ -2908,8 +2991,8 @@ export func createUser(
  */
 func setUser(c as Client, name as string, changes as map of string to string) {
     def params as map of string to string init $changes;
-    $params["name"] = checkLabel($name, "user");
-    $params["new_name"] = $name;
+    $params["name"] = text(checkLabel($name, "user"));
+    $params["new_name"] = text($name);
     core($c, "SYNO.Core.User", "set", $params, false);
 }
 
@@ -2921,11 +3004,11 @@ func setUser(c as Client, name as string, changes as map of string to string) {
  * @param password {string} the new password
  * @throws {SynologyError} kind `"synology"` on an empty password, or when DSM refuses
  */
-export func setUserPassword(c as Client, name as string, password as string) {
+export func setUserPassword(c as Client, name as string, password as string) as null {
     if ($password == "") {
         fail("an account needs a password");
     }
-    setUser($c, $name, {"password": $password});
+    setUser($c, $name, {"password": text($password)});
 }
 
 /**
@@ -2937,7 +3020,7 @@ export func setUserPassword(c as Client, name as string, password as string) {
  * @param enabled {bool} whether it may log in
  * @throws {SynologyError} kind `"synology"` when DSM refuses
  */
-export func setUserEnabled(c as Client, name as string, enabled as bool) {
+export func setUserEnabled(c as Client, name as string, enabled as bool) as null {
     def expired as string init "now";
     if ($enabled) {
         $expired = "normal";
@@ -2953,8 +3036,8 @@ export func setUserEnabled(c as Client, name as string, enabled as bool) {
  * @param name {string} the account name
  * @throws {SynologyError} kind `"synology"` as `call`
  */
-export func deleteUser(c as Client, name as string) {
-    core($c, "SYNO.Core.User", "delete", {"name": checkLabel($name, "user")}, false);
+export func deleteUser(c as Client, name as string) as null {
+    core($c, "SYNO.Core.User", "delete", {"name": text(checkLabel($name, "user"))}, false);
 }
 
 /**
@@ -2964,7 +3047,7 @@ export func deleteUser(c as Client, name as string) {
  * @return {list of Group} the groups
  * @throws {SynologyError} kind `"synology"` as `call`
  */
-export func groups(c as Client) {
+export func groups(c as Client) as list of Group {
     def params as map of string to string init {
         "type": "local",
         "offset": "0",
@@ -2991,9 +3074,9 @@ export func groups(c as Client) {
  * @return {list of string} the account names
  * @throws {SynologyError} kind `"synology"` as `call`
  */
-export func groupMembers(c as Client, group as string) {
+export func groupMembers(c as Client, group as string) as list of string {
     def params as map of string to string init {
-        "group": checkLabel($group, "group"),
+        "group": text(checkLabel($group, "group")),
         "ingroup": "true"
     };
     def d as json.Value init core($c, "SYNO.Core.Group.Member", "list", $params, true);
@@ -3020,7 +3103,7 @@ func changeMembers(c as Client, group as string, add as list of string, remove a
         checkLabel($name, "user");
     }
     def params as map of string to string init {
-        "group": checkLabel($group, "group"),
+        "group": text(checkLabel($group, "group")),
         "add_member": json.encode($add),
         "remove_member": json.encode($remove)
     };
@@ -3035,7 +3118,7 @@ func changeMembers(c as Client, group as string, add as list of string, remove a
  * @param names {list of string} the accounts
  * @throws {SynologyError} kind `"synology"` on a bad name, or when DSM refuses
  */
-export func addToGroup(c as Client, group as string, names as list of string) {
+export func addToGroup(c as Client, group as string, names as list of string) as null {
     changeMembers($c, $group, $names, []);
 }
 
@@ -3047,7 +3130,7 @@ export func addToGroup(c as Client, group as string, names as list of string) {
  * @param names {list of string} the accounts
  * @throws {SynologyError} kind `"synology"` on a bad name, or when DSM refuses
  */
-export func removeFromGroup(c as Client, group as string, names as list of string) {
+export func removeFromGroup(c as Client, group as string, names as list of string) as null {
     changeMembers($c, $group, [], $names);
 }
 
@@ -3062,7 +3145,11 @@ export func removeFromGroup(c as Client, group as string, names as list of strin
  * @throws {SynologyError} kind `"synology"` on a bad name or volume, or when DSM
  *   refuses
  */
-export func createShare(c as Client, name as string, volume as string, description as string) {
+export func createShare(
+    c as Client,
+    name as string,
+    volume as string,
+    description as string) as string {
     checkLabel($name, "share");
     if (strings.contains($name, "/") or not regex.matches("^/[A-Za-z0-9_]+$", $volume)) {
         fail("a share is a name on a volume such as /volume1, got " + shown($name) + " on " +
@@ -3074,7 +3161,10 @@ export func createShare(c as Client, name as string, volume as string, descripti
     $settings = json.set($settings, "/vol_path", $volume);
     $settings = json.set($settings, "/desc", $description);
     def spec as ApiInfo init apiInfo($c, "SYNO.Core.Share");
-    def params as map of string to string init {"name": $name, "shareinfo": json.encode($settings)};
+    def params as map of string to string init {
+        "name": text($name),
+        "shareinfo": json.encode($settings)
+    };
     def what as string init "SYNO.Core.Share create";
     dataOf(send($c, $spec, $spec.maxVersion, "create", $params, false), "SYNO.Core.Share", $what);
     return "/" + $name;
@@ -3087,8 +3177,8 @@ export func createShare(c as Client, name as string, volume as string, descripti
  * @param name {string} the share name
  * @throws {SynologyError} kind `"synology"` as `call`
  */
-export func deleteShare(c as Client, name as string) {
-    core($c, "SYNO.Core.Share", "delete", {"name": checkLabel($name, "share")}, false);
+export func deleteShare(c as Client, name as string) as null {
+    core($c, "SYNO.Core.Share", "delete", {"name": text(checkLabel($name, "share"))}, false);
 }
 
 /**
@@ -3117,13 +3207,16 @@ func principalType(kind as string) {
  * @return {list of SharePermission} every user or group, with its access
  * @throws {SynologyError} kind `"synology"` as `call`
  */
-export func sharePermissions(c as Client, share as string, kind as string) {
+export func sharePermissions(
+    c as Client,
+    share as string,
+    kind as string) as list of SharePermission {
     def out as list of SharePermission init [];
     def offset as int init 0;
     def more as bool init true;
     while ($more) {
         def params as map of string to string init {
-            "name": checkLabel($share, "share"),
+            "name": text(checkLabel($share, "share")),
             "user_group_type": principalType($kind),
             "action": "enum",
             "offset": convert.toString($offset),
@@ -3167,7 +3260,7 @@ export func setSharePermission(
     share as string,
     kind as string,
     name as string,
-    access as string) {
+    access as string) as null {
     if (not lists.contains(["rw", "ro", "deny", "none"], $access)) {
         fail("an access is rw, ro, deny or none, got " + shown($access));
     }
@@ -3178,7 +3271,7 @@ export func setSharePermission(
     $entry = json.set($entry, "/is_deny", $access == "deny");
     def entries as json.Value init json.insert(json.decode("[]"), "/-", $entry);
     def params as map of string to string init {
-        "name": checkLabel($share, "share"),
+        "name": text(checkLabel($share, "share")),
         "user_group_type": principalType($kind),
         "permissions": json.encode($entries)
     };
@@ -3216,7 +3309,7 @@ func certificateFrom(d as json.Value, p as string) {
  * @return {list of Certificate} the certificates
  * @throws {SynologyError} kind `"synology"` as `call`
  */
-export func certificates(c as Client) {
+export func certificates(c as Client) as list of Certificate {
     def d as json.Value init coreAt($c, "SYNO.Core.Certificate.CRT", 1, "list", {}, true);
     def out as list of Certificate init [];
     for (def p in items($d, "/certificates")) {
@@ -3251,7 +3344,7 @@ export func importCertificate(
     chain as bytes,
     description as string,
     replaceId as string,
-    asDefault as bool) {
+    asDefault as bool) as string {
     if (len($key) == 0 or len($cert) == 0) {
         fail("a certificate needs its key and certificate");
     }
@@ -3285,7 +3378,7 @@ export func importCertificate(
  * @param id {string} the certificate's id
  * @throws {SynologyError} kind `"synology"` as `call`
  */
-export func setDefaultCertificate(c as Client, id as string) {
+export func setDefaultCertificate(c as Client, id as string) as null {
     def params as map of string to string init {
         "id": json.encode(checkLabel($id, "certificate")),
         "desc": '""',
@@ -3301,7 +3394,7 @@ export func setDefaultCertificate(c as Client, id as string) {
  * @param id {string} the certificate's id
  * @throws {SynologyError} kind `"synology"` when a service still uses it, or as `call`
  */
-export func deleteCertificate(c as Client, id as string) {
+export func deleteCertificate(c as Client, id as string) as null {
     def params as map of string to string init {
         "ids": json.encode([checkLabel($id, "certificate")])
     };
@@ -3318,7 +3411,7 @@ export func deleteCertificate(c as Client, id as string) {
  * @throws {SynologyError} kind `"synology"` when no certificate lists the service,
  *   or as `call`
  */
-export func assignCertificate(c as Client, id as string, service as string) {
+export func assignCertificate(c as Client, id as string, service as string) as null {
     checkLabel($id, "certificate");
     def d as json.Value init coreAt($c, "SYNO.Core.Certificate.CRT", 1, "list", {}, true);
     def oldId as string init "";
@@ -3359,9 +3452,9 @@ export func assignCertificate(c as Client, id as string, service as string) {
  * @throws {SynologyError} kind `"synology"` when the share is not on Btrfs, or as
  *   `call`
  */
-export func snapshots(c as Client, share as string) {
+export func snapshots(c as Client, share as string) as list of Snapshot {
     def params as map of string to string init {
-        "name": checkLabel($share, "share"),
+        "name": text(checkLabel($share, "share")),
         "filter": '{"attr":[]}',
         "additional": "[]",
         "offset": "0",
@@ -3390,11 +3483,15 @@ export func snapshots(c as Client, share as string) {
  * @return {string} the snapshot's name
  * @throws {SynologyError} kind `"synology"` as `call`
  */
-export func createSnapshot(c as Client, share as string, description as string, lock as bool) {
+export func createSnapshot(
+    c as Client,
+    share as string,
+    description as string,
+    lock as bool) as string {
     def snapinfo as json.Value init json.set(json.decode('{}'), "/desc", $description);
     $snapinfo = json.set($snapinfo, "/lock", $lock);
     def params as map of string to string init {
-        "name": checkLabel($share, "share"),
+        "name": text(checkLabel($share, "share")),
         "snapinfo": json.encode($snapinfo)
     };
     def d as json.Value init coreAt($c, "SYNO.Core.Share.Snapshot", 1, "create", $params, false);
@@ -3409,9 +3506,9 @@ export func createSnapshot(c as Client, share as string, description as string, 
  * @param name {string} the snapshot's name
  * @throws {SynologyError} kind `"synology"` as `call`
  */
-export func deleteSnapshot(c as Client, share as string, name as string) {
+export func deleteSnapshot(c as Client, share as string, name as string) as null {
     def params as map of string to string init {
-        "name": checkLabel($share, "share"),
+        "name": text(checkLabel($share, "share")),
         "snapshots": json.encode([checkLabel($name, "snapshot")])
     };
     coreAt($c, "SYNO.Core.Share.Snapshot", 1, "delete", $params, false);
@@ -3424,7 +3521,7 @@ export func deleteSnapshot(c as Client, share as string, name as string) {
  * @return {Utilization} the figures
  * @throws {SynologyError} kind `"synology"` as `call`
  */
-export func utilization(c as Client) {
+export func utilization(c as Client) as Utilization {
     def d as json.Value init coreAt($c, "SYNO.Core.System.Utilization", 0, "get", {}, true);
     def u as Utilization init Utilization{
         cpuPercent: number($d, "/cpu/user_load") + number($d, "/cpu/system_load") +
@@ -3461,7 +3558,7 @@ func storageInfo(c as Client) {
  * @return {list of Volume} the volumes
  * @throws {SynologyError} kind `"synology"` as `call`
  */
-export func volumes(c as Client) {
+export func volumes(c as Client) as list of Volume {
     def d as json.Value init storageInfo($c);
     def out as list of Volume init [];
     for (def p in items($d, "/volumes")) {
@@ -3484,7 +3581,7 @@ export func volumes(c as Client) {
  * @return {list of Disk} the drives
  * @throws {SynologyError} kind `"synology"` as `call`
  */
-export func disks(c as Client) {
+export func disks(c as Client) as list of Disk {
     def d as json.Value init storageInfo($c);
     def out as list of Disk init [];
     for (def p in items($d, "/disks")) {
@@ -3507,7 +3604,7 @@ export func disks(c as Client) {
  * @param c {Client} the client
  * @throws {SynologyError} kind `"synology"` as `call`
  */
-export func reboot(c as Client) {
+export func reboot(c as Client) as null {
     coreAt($c, "SYNO.Core.System", 0, "reboot", {}, false);
 }
 
@@ -3517,7 +3614,7 @@ export func reboot(c as Client) {
  * @param c {Client} the client
  * @throws {SynologyError} kind `"synology"` as `call`
  */
-export func shutdown(c as Client) {
+export func shutdown(c as Client) as null {
     coreAt($c, "SYNO.Core.System", 0, "shutdown", {}, false);
 }
 
@@ -3528,7 +3625,7 @@ export func shutdown(c as Client) {
  * @return {DsmUpdate} what is on offer
  * @throws {SynologyError} kind `"synology"` as `call`
  */
-export func checkUpdate(c as Client) {
+export func checkUpdate(c as Client) as DsmUpdate {
     def d as json.Value init coreAt($c, "SYNO.Core.Upgrade.Server", 0, "check", {}, true);
     return DsmUpdate{
         available: flag($d, "/update/available"),
@@ -3544,7 +3641,7 @@ export func checkUpdate(c as Client) {
  * @return {list of Package} the packages
  * @throws {SynologyError} kind `"synology"` as `call`
  */
-export func packages(c as Client) {
+export func packages(c as Client) as list of Package {
     def params as map of string to string init {"additional": '["status"]'};
     def d as json.Value init coreAt($c, "SYNO.Core.Package", 0, "list", $params, true);
     def out as list of Package init [];
@@ -3570,7 +3667,7 @@ func controlPackage(c as Client, id as string, action as string) {
     if (not regex.matches("^[A-Za-z0-9_.-]+$", $id)) {
         fail("a package id is letters, digits, _, . and -, got " + shown($id));
     }
-    coreAt($c, "SYNO.Core.Package.Control", 0, $action, {"id": $id}, false);
+    coreAt($c, "SYNO.Core.Package.Control", 0, $action, {"id": text($id)}, false);
 }
 
 /**
@@ -3580,7 +3677,7 @@ func controlPackage(c as Client, id as string, action as string) {
  * @param id {string} the package id, e.g. `ContainerManager`
  * @throws {SynologyError} kind `"synology"` on a bad id, or as `call`
  */
-export func startPackage(c as Client, id as string) {
+export func startPackage(c as Client, id as string) as null {
     controlPackage($c, $id, "start");
 }
 
@@ -3591,7 +3688,7 @@ export func startPackage(c as Client, id as string) {
  * @param id {string} the package id
  * @throws {SynologyError} kind `"synology"` on a bad id, or as `call`
  */
-export func stopPackage(c as Client, id as string) {
+export func stopPackage(c as Client, id as string) as null {
     controlPackage($c, $id, "stop");
 }
 
@@ -3623,7 +3720,7 @@ func serviceOf(service as string) {
  * @return {bool} whether it is on
  * @throws {SynologyError} kind `"synology"` on another service, or as `call`
  */
-export func serviceEnabled(c as Client, service as string) {
+export func serviceEnabled(c as Client, service as string) as bool {
     def which as list of string init serviceOf($service);
     return flag(coreAt($c, $which[0], 0, "get", {}, true), "/" + $which[1]);
 }
@@ -3636,7 +3733,7 @@ export func serviceEnabled(c as Client, service as string) {
  * @param enabled {bool} whether it is on
  * @throws {SynologyError} kind `"synology"` on another service, or as `call`
  */
-export func setService(c as Client, service as string, enabled as bool) {
+export func setService(c as Client, service as string, enabled as bool) as null {
     def which as list of string init serviceOf($service);
     coreAt($c, $which[0], 0, "set", {$which[1]: convert.toString($enabled)}, false);
 }
@@ -3648,7 +3745,7 @@ export func setService(c as Client, service as string, enabled as bool) {
  * @return {list of ScheduledTask} the tasks
  * @throws {SynologyError} kind `"synology"` as `call`
  */
-export func scheduledTasks(c as Client) {
+export func scheduledTasks(c as Client) as list of ScheduledTask {
     def out as list of ScheduledTask init [];
     def offset as int init 0;
     def more as bool init true;
@@ -3701,7 +3798,7 @@ func taskList(job as ScheduledTask, extra as map of string to bool) {
  * @param job {ScheduledTask} the task, from `scheduledTasks`
  * @throws {SynologyError} kind `"synology"` as `call`
  */
-export func runScheduledTask(c as Client, job as ScheduledTask) {
+export func runScheduledTask(c as Client, job as ScheduledTask) as null {
     coreAt($c, "SYNO.Core.TaskScheduler", 2, "run", {"tasks": taskList($job, {})}, false);
 }
 
@@ -3713,7 +3810,7 @@ export func runScheduledTask(c as Client, job as ScheduledTask) {
  * @param enabled {bool} whether it runs on its schedule
  * @throws {SynologyError} kind `"synology"` as `call`
  */
-export func setScheduledTaskEnabled(c as Client, job as ScheduledTask, enabled as bool) {
+export func setScheduledTaskEnabled(c as Client, job as ScheduledTask, enabled as bool) as null {
     def params as map of string to string init {"status": taskList($job, {"enable": $enabled})};
     coreAt($c, "SYNO.Core.TaskScheduler", 2, "set_enable", $params, false);
 }
@@ -3726,7 +3823,7 @@ export func setScheduledTaskEnabled(c as Client, job as ScheduledTask, enabled a
  * @return {list of TaskResult} the runs
  * @throws {SynologyError} kind `"synology"` as `call`
  */
-export func taskResults(c as Client, job as ScheduledTask) {
+export func taskResults(c as Client, job as ScheduledTask) as list of TaskResult {
     def params as map of string to string init {"id": convert.toString($job.id)};
     def d as json.Value init coreAt(
         $c,
@@ -3775,7 +3872,7 @@ func backupFrom(d as json.Value, p as string) {
  * @throws {SynologyError} kind `"synology"` when Hyper Backup is not installed, or as
  *   `call`
  */
-export func backupTasks(c as Client) {
+export func backupTasks(c as Client) as list of BackupTask {
     def d as json.Value init coreAt($c, "SYNO.Backup.Task", -1, "list", {}, true);
     def out as list of BackupTask init [];
     for (def p in items($d, "/task_list")) {
@@ -3801,7 +3898,7 @@ def const BACKUP_FIELDS as list of string init [
  * @return {BackupTask} the task
  * @throws {SynologyError} kind `"synology"` as `call`
  */
-export func backupStatus(c as Client, id as int) {
+export func backupStatus(c as Client, id as int) as BackupTask {
     def params as map of string to string init {
         "task_id": convert.toString($id),
         "blOnline": "false",
@@ -3821,7 +3918,7 @@ export func backupStatus(c as Client, id as int) {
  * @throws {SynologyError} kind `"synology"` when it is not in a state to back up, or
  *   as `call`
  */
-export func runBackup(c as Client, id as int) {
+export func runBackup(c as Client, id as int) as null {
     coreAt($c, "SYNO.Backup.Task", -1, "backup", {"task_id": convert.toString($id)}, false);
 }
 
@@ -3846,7 +3943,7 @@ func checkContainer(name as string) {
  * @throws {SynologyError} kind `"synology"` when Container Manager is not installed,
  *   or as `call`
  */
-export func containers(c as Client) {
+export func containers(c as Client) as list of Container {
     def params as map of string to string init {"limit": "-1", "offset": "0", "type": "all"};
     def d as json.Value init coreAt($c, "SYNO.Docker.Container", 0, "list", $params, true);
     def out as list of Container init [];
@@ -3870,8 +3967,14 @@ export func containers(c as Client) {
  * @return {json.Value} the data
  * @throws {SynologyError} kind `"synology"` when there is none, or as `call`
  */
-export func inspectContainer(c as Client, name as string) {
-    return coreAt($c, "SYNO.Docker.Container", 0, "get", {"name": checkContainer($name)}, true);
+export func inspectContainer(c as Client, name as string) as json.Value {
+    return coreAt(
+        $c,
+        "SYNO.Docker.Container",
+        0,
+        "get",
+        {"name": text(checkContainer($name))},
+        true);
 }
 
 /**
@@ -3882,7 +3985,7 @@ export func inspectContainer(c as Client, name as string) {
  * @param action {string} the method
  */
 func controlContainer(c as Client, name as string, action as string) {
-    coreAt($c, "SYNO.Docker.Container", 0, $action, {"name": checkContainer($name)}, false);
+    coreAt($c, "SYNO.Docker.Container", 0, $action, {"name": text(checkContainer($name))}, false);
 }
 
 /**
@@ -3892,7 +3995,7 @@ func controlContainer(c as Client, name as string, action as string) {
  * @param name {string} the container name
  * @throws {SynologyError} kind `"synology"` on a bad name, or as `call`
  */
-export func startContainer(c as Client, name as string) {
+export func startContainer(c as Client, name as string) as null {
     controlContainer($c, $name, "start");
 }
 
@@ -3903,7 +4006,7 @@ export func startContainer(c as Client, name as string) {
  * @param name {string} the container name
  * @throws {SynologyError} kind `"synology"` on a bad name, or as `call`
  */
-export func stopContainer(c as Client, name as string) {
+export func stopContainer(c as Client, name as string) as null {
     controlContainer($c, $name, "stop");
 }
 
@@ -3914,7 +4017,7 @@ export func stopContainer(c as Client, name as string) {
  * @param name {string} the container name
  * @throws {SynologyError} kind `"synology"` on a bad name, or as `call`
  */
-export func restartContainer(c as Client, name as string) {
+export func restartContainer(c as Client, name as string) as null {
     controlContainer($c, $name, "restart");
 }
 
@@ -3927,9 +4030,9 @@ export func restartContainer(c as Client, name as string) {
  * @throws {SynologyError} kind `"synology"` when it runs and `force` is false, or as
  *   `call`
  */
-export func deleteContainer(c as Client, name as string, force as bool) {
+export func deleteContainer(c as Client, name as string, force as bool) as null {
     def params as map of string to string init {
-        "name": checkContainer($name),
+        "name": text(checkContainer($name)),
         "force": convert.toString($force)
     };
     coreAt($c, "SYNO.Docker.Container", 0, "delete", $params, false);
@@ -3944,12 +4047,12 @@ export func deleteContainer(c as Client, name as string, force as bool) {
  * @return {list of LogLine} the lines
  * @throws {SynologyError} kind `"synology"` on a bad name or limit, or as `call`
  */
-export func containerLogs(c as Client, name as string, limit as int) {
+export func containerLogs(c as Client, name as string, limit as int) as list of LogLine {
     if ($limit < 1) {
         fail("a log read asks for at least one line");
     }
     def params as map of string to string init {
-        "name": checkContainer($name),
+        "name": text(checkContainer($name)),
         "sort_dir": "DESC",
         "offset": "0",
         "limit": convert.toString($limit)
@@ -3990,7 +4093,7 @@ func checkImage(repository as string, tag as string) {
  * @return {list of ContainerImage} the images
  * @throws {SynologyError} kind `"synology"` as `call`
  */
-export func containerImages(c as Client) {
+export func containerImages(c as Client) as list of ContainerImage {
     def params as map of string to string init {"limit": "-1", "offset": "0", "show_dsm": "false"};
     def d as json.Value init coreAt($c, "SYNO.Docker.Image", 0, "list", $params, true);
     def out as list of ContainerImage init [];
@@ -4020,9 +4123,9 @@ export func containerImages(c as Client) {
  * @param tag {string} e.g. `alpine`
  * @throws {SynologyError} kind `"synology"` on a bad name, or as `call`
  */
-export func pullContainerImage(c as Client, repository as string, tag as string) {
+export func pullContainerImage(c as Client, repository as string, tag as string) as null {
     checkImage($repository, $tag);
-    def params as map of string to string init {"repository": $repository, "tag": $tag};
+    def params as map of string to string init {"repository": text($repository), "tag": text($tag)};
     coreAt($c, "SYNO.Docker.Image", 0, "pull", $params, false);
 }
 
@@ -4034,9 +4137,9 @@ export func pullContainerImage(c as Client, repository as string, tag as string)
  * @param tag {string} e.g. `alpine`
  * @throws {SynologyError} kind `"synology"` when a container uses it, or as `call`
  */
-export func deleteContainerImage(c as Client, repository as string, tag as string) {
+export func deleteContainerImage(c as Client, repository as string, tag as string) as null {
     checkImage($repository, $tag);
-    def params as map of string to string init {"name": $repository, "tag": $tag};
+    def params as map of string to string init {"name": text($repository), "tag": text($tag)};
     coreAt($c, "SYNO.Docker.Image", 0, "delete", $params, false);
 }
 
@@ -4081,7 +4184,7 @@ func checkProject(id as string) {
  * @return {list of Project} the projects, by name
  * @throws {SynologyError} kind `"synology"` as `call`
  */
-export func projects(c as Client) {
+export func projects(c as Client) as list of Project {
     def d as json.Value init coreAt($c, "SYNO.Docker.Project", 0, "list", {}, true);
     def out as list of Project init [];
     if (kindAt($d, "") != "map") {
@@ -4107,13 +4210,13 @@ export func projects(c as Client) {
  * @return {Project} the project
  * @throws {SynologyError} kind `"synology"` when there is none, or as `call`
  */
-export func project(c as Client, id as string) {
+export func project(c as Client, id as string) as Project {
     def d as json.Value init coreAt(
         $c,
         "SYNO.Docker.Project",
         0,
         "get",
-        {"id": checkProject($id)},
+        {"id": text(checkProject($id))},
         true);
     return projectFrom($d, "");
 }
@@ -4136,7 +4239,11 @@ export func project(c as Client, id as string) {
  *   def id as string init synology.createProject($c, "web", "/docker/web", $yaml);
  *   synology.buildProject($c, $id);
  */
-export func createProject(c as Client, name as string, folder as string, compose as string) {
+export func createProject(
+    c as Client,
+    name as string,
+    folder as string,
+    compose as string) as string {
     if (not regex.matches("^[a-z0-9][a-z0-9_-]*$", $name)) {
         fail("a project name is lowercase letters, digits, _ and -, got " + shown($name));
     }
@@ -4145,9 +4252,9 @@ export func createProject(c as Client, name as string, folder as string, compose
         fail("a project needs its compose.yaml");
     }
     def params as map of string to string init {
-        "name": $name,
+        "name": text($name),
         "share_path": $path,
-        "content": $compose,
+        "content": text($compose),
         "enable_service_portal": "false",
         "service_portal_protocol": "http"
     };
@@ -4167,7 +4274,7 @@ export func createProject(c as Client, name as string, folder as string, compose
  * @param action {string} the method
  */
 func controlProject(c as Client, id as string, action as string) {
-    coreAt($c, "SYNO.Docker.Project", 0, $action, {"id": checkProject($id)}, false);
+    coreAt($c, "SYNO.Docker.Project", 0, $action, {"id": text(checkProject($id))}, false);
 }
 
 /**
@@ -4178,7 +4285,7 @@ func controlProject(c as Client, id as string, action as string) {
  * @param id {string} the project id
  * @throws {SynologyError} kind `"synology"` as `call`
  */
-export func buildProject(c as Client, id as string) {
+export func buildProject(c as Client, id as string) as null {
     controlProject($c, $id, "build");
 }
 
@@ -4189,7 +4296,7 @@ export func buildProject(c as Client, id as string) {
  * @param id {string} the project id
  * @throws {SynologyError} kind `"synology"` as `call`
  */
-export func startProject(c as Client, id as string) {
+export func startProject(c as Client, id as string) as null {
     controlProject($c, $id, "start");
 }
 
@@ -4200,7 +4307,7 @@ export func startProject(c as Client, id as string) {
  * @param id {string} the project id
  * @throws {SynologyError} kind `"synology"` as `call`
  */
-export func stopProject(c as Client, id as string) {
+export func stopProject(c as Client, id as string) as null {
     controlProject($c, $id, "stop");
 }
 
@@ -4212,9 +4319,9 @@ export func stopProject(c as Client, id as string) {
  * @param keepFiles {bool} keep the project's folder and `compose.yaml`
  * @throws {SynologyError} kind `"synology"` while it runs, or as `call`
  */
-export func deleteProject(c as Client, id as string, keepFiles as bool) {
+export func deleteProject(c as Client, id as string, keepFiles as bool) as null {
     def params as map of string to string init {
-        "id": checkProject($id),
+        "id": text(checkProject($id)),
         "preserve_content": convert.toString($keepFiles)
     };
     coreAt($c, "SYNO.Docker.Project", 0, "delete", $params, false);
@@ -4231,8 +4338,7 @@ func pointerToken(key as string) {
 }
 
 /**
- * The type of a node, `missing` when the pointer does not resolve. Jennifer
- * 0.25.0's `json.typeOf` throws for a missing member instead.
+ * The type of a node, `missing` when the pointer does not resolve.
  *
  * @param v {json.Value} the document
  * @param ptr {string} the pointer; "" for the root
@@ -4260,7 +4366,16 @@ func field(v as json.Value, ptr as string) {
     if ($kind == "string") {
         return json.asString($v, $ptr);
     } elseif ($kind == "int") {
-        return convert.toString(json.asInt($v, $ptr));
+        # An integer outside int64 is kept exactly, and `asInt` refuses
+        # it; its JSON text is every digit.
+        try {
+            return convert.toString(json.asInt($v, $ptr));
+        } catch (e) {
+            if ($e.kind != "json") {
+                throw $e;
+            }
+            return json.encode(json.get($v, $ptr));
+        }
     } elseif ($kind == "float") {
         return convert.toString(json.asFloat($v, $ptr));
     } elseif ($kind == "bool") {
@@ -4283,9 +4398,21 @@ func field(v as json.Value, ptr as string) {
 func number(v as json.Value, ptr as string) {
     def kind as string init kindAt($v, $ptr);
     if ($kind == "int") {
-        return json.asInt($v, $ptr);
+        # Outside int64: an exact big int that `asInt` refuses.
+        try {
+            return json.asInt($v, $ptr);
+        } catch (e) {
+            if ($e.kind != "json") {
+                throw $e;
+            }
+            return 0;
+        }
     } elseif ($kind == "float") {
-        return math.trunc(json.asFloat($v, $ptr));
+        try {
+            return math.trunc(json.asFloat($v, $ptr));
+        } catch (e) {
+            return 0;
+        }
     } elseif ($kind == "string") {
         try {
             return convert.toInt(strings.trim(json.asString($v, $ptr)));
@@ -4343,22 +4470,22 @@ func httpOptions(timeoutMs as int, maxBytes as int, tls as net.TLSOptions) {
     return $o;
 }
 
-# textResponse is a byte response with its body decoded as UTF-8; a body that is
-# not valid UTF-8 throws kind "http".
-func textResponse(r as http.BytesResponse) {
-    def body as string;
+# textResponse is a byte response with its body as text. A body that is not
+# UTF-8 is refused in a 2xx answer and reads as "" in any other, which keeps
+# its status.
+func textResponse(r as http.BytesResponse, what as string) {
+    def text as string init "";
     try {
-        $body = encoding.decode("utf-8", $r.body);
+        $text = encoding.decode("utf-8", $r.body);
     } catch (e) {
-        throw Error{
-            kind: "http",
-            message: "http: response body is not valid UTF-8 (use the byte verbs)"
-        };
+        if ($r.status >= 200 and $r.status < 300) {
+            fail($what + ": the reply is not UTF-8");
+        }
     }
     return http.Response{
         status: $r.status,
         statusText: $r.statusText,
         headers: $r.headers,
-        body: $body
+        body: $text
     };
 }
