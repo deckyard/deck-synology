@@ -18,6 +18,7 @@ fails. A `path` or `folder` is a File Station™ path such as `/photo/2024`.
 | `ERROR_KIND` | `"synology"` | the `kind` of every error the deck throws |
 | `DEFAULT_PORT` | `5001` | the port `client` adds to a bare host |
 | `PAGE_SIZE` | `1000` | entries `files` and `shares` ask for per request |
+| `MAX_PAGES` | `1000` | the most pages a listing fetches; more is kind `"limit"` |
 
 ## Types
 

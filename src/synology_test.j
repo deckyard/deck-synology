@@ -1652,7 +1652,7 @@ func testAnIdleTimeoutKeepsItsKind() {
     net.close($srv);
     for (def kind in ["closed", "cancelled"]) {
         try {
-            failTransport("x", Error{kind: $kind, message: "m"});
+            failTransport("x", $kind, "m");
             missed();
         } catch (e) {
             testing.assertEqual($e.kind, $kind);
@@ -1830,14 +1830,12 @@ func testARefusalNotUtf8KeepsTheStatus() {
     finish($unused);
     $c.url = "http://" + httpd.address($srv);
     def data as bytes init encoding.encode("utf-8", "x");
-    for (def want in [502, 503, 0, 0]) {
+    for (def want in [502, 503, 0]) {
         try {
             if ($want == 503) {
                 upload($c, "/photo", "a.txt", $data, false);
-            } elseif ($want == 502) {
-                info($c);
             } else {
-                download($c, "/photo/a.json", 0);
+                info($c);
             }
             missed();
         } catch (e) {
@@ -1845,6 +1843,8 @@ func testARefusalNotUtf8KeepsTheStatus() {
             testing.assertEqual($e.status, $want);
         }
     }
+    # a file need not be UTF-8, whatever type it is sent as
+    testing.assertEqual(len(download($c, "/photo/a.json", 0)), 3);
     task.wait($t);
     httpd.shutdown($srv);
 }
@@ -1866,4 +1866,193 @@ func testAMalformedHostIsRefused() {
             testing.assertFalse(strings.contains(messageOf($e), "ter2"));
         }
     }
+}
+
+# A stored JSON file is a file, even one that looks like an envelope; only an
+# envelope with an error code is DSM's refusal.
+func testDownloadOfAJsonFile() {
+    def contents as list of string init [
+        '{"a":1}',
+        '[1,2]',
+        '{"success":false}',
+        '{"success":true,"error":{"code":7}}',
+        '{"cut',
+        strings.replicate("[", 5000)
+    ];
+    def replies as list of Reply init [];
+    for (def content in $contents) {
+        $replies[] = Reply{
+            status: 200,
+            contentType: "application/json; charset=utf-8",
+            body: $content
+        };
+    }
+    def f as Fake init fake($replies);
+    def c as Client init session($f);
+    for (def content in $contents) {
+        testing.assertEqual(encoding.decode("utf-8", download($c, "/share/a.json", 0)), $content);
+    }
+    finish($f);
+}
+
+# A negative cap is no cap.
+func testDownloadWithoutACap() {
+    def f as Fake init fake([
+        Reply{status: 200, contentType: "application/octet-stream", body: "0123456789"}
+    ]);
+    testing.assertEqual(len(download(session($f), "/photo/big.bin", -1)), 10);
+    finish($f);
+}
+
+func testNegativeSettingsAreRefused() {
+    for (def retries in [false, true]) {
+        try {
+            if ($retries) {
+                withRetries(client("nas"), -1);
+            } else {
+                withTimeout(client("nas"), -5);
+            }
+            missed();
+        } catch (e) {
+            testing.assertContains(messageOf($e), "0 or more");
+        }
+    }
+}
+
+# A reply `http` cannot read is a SynologyError, not an interpreter fault, on
+# each of the three request paths.
+func testAMalformedReplyIsASynologyError() {
+    def l as net.Listener init net.listen("127.0.0.1:0");
+    def t as task of int init spawn {
+        for (def i in 0..3) {
+            def conn as net.Conn init net.accept($l);
+            net.readBytes($conn, 65536);
+            net.writeBytes(
+                $conn,
+                encoding.encode("utf-8", "HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\n"));
+            net.close($conn);
+        }
+        return 3;
+    };
+    def unused as Fake init fake([]);
+    def c as Client init session($unused);
+    finish($unused);
+    $c.url = "http://" + net.address($l);
+    for (def verb in ["getinfo", "upload", "download"]) {
+        try {
+            if ($verb == "upload") {
+                upload($c, "/photo", "a.txt", encoding.encode("utf-8", "a"), false);
+            } elseif ($verb == "download") {
+                download($c, "/photo/a.jpg", 0);
+            } else {
+                info($c);
+            }
+            missed();
+        } catch (e) {
+            testing.assertContains(messageOf($e), $verb + ": ");
+            testing.assertEqual($e.status, 0);
+            testing.assertEqual($e.code, 0);
+        }
+    }
+    task.wait($t);
+    net.close($l);
+}
+
+/**
+ * Answer every request with the same reply until the server is shut down.
+ *
+ * @param srv {httpd.Server} the listening server
+ * @param body {string} the reply's body
+ * @return {int} the requests answered
+ */
+func serveSame(srv as httpd.Server, body as string) {
+    def n as int init 0;
+    while (true) {
+        def req as httpd.Request;
+        try {
+            $req = httpd.accept($srv);
+        } catch (e) {
+            return $n;
+        }
+        $n = $n + 1;
+        httpd.respond($req, 200, $body);
+    }
+    return $n;
+}
+
+# A host that keeps reporting more entries ends at MAX_PAGES in each paged
+# listing.
+func testPagedListingsAreBounded() {
+    def data as string init '"total":1000000000,"shares":[{"name":"a","path":"/a"}],' +
+        '"files":[{"name":"a","path":"/photo/a"}],"items":[{"name":"a"}],"tasks":[{"id":1}]';
+    for (def verb in ["shares", "files", "sharePermissions", "scheduledTasks"]) {
+        def srv as httpd.Server init httpd.listen("127.0.0.1:0");
+        def t as task of int init spawn {
+            return serveSame($srv, '{"success":true,"data":{' + $data + '}}');
+        };
+        def unused as Fake init fake([]);
+        def c as Client init session($unused);
+        finish($unused);
+        $c.url = "http://" + httpd.address($srv);
+        try {
+            if ($verb == "shares") {
+                shares($c);
+            } elseif ($verb == "files") {
+                files($c, "/photo");
+            } elseif ($verb == "sharePermissions") {
+                sharePermissions($c, "photo", "user");
+            } else {
+                scheduledTasks($c);
+            }
+            missed();
+        } catch (e) {
+            testing.assertEqual($e.kind, "limit");
+            testing.assertContains($e.message, ": more than 1000 pages");
+        }
+        httpd.shutdown($srv);
+        testing.assertEqual(task.wait($t), MAX_PAGES);
+    }
+}
+
+# Paths and names in a reply are held to the checks a caller's are.
+func testUnusableEntriesAreRefused() {
+    def bad as list of string init [
+        '{"name":"passwd","path":"/../../etc/passwd"}',
+        '{"name":"../x","path":"/photo/../x"}',
+        '{"name":"a","path":"/photo/b"}',
+        '{"name":"a","path":"/video/a"}',
+        '{"name":"a","path":"/photo/sub/a"}',
+        '{"name":"a","path":"photo/a"}',
+        '{"name":"a\nb","path":"/photo/a\nb"}',
+        '{"name":"a"}',
+        '{"path":"/photo/a"}'
+    ];
+    def replies as list of Reply init [];
+    for (def entry in $bad) {
+        $replies[] = ok('{"total":1,"files":[' + $entry + ']}');
+    }
+    $replies[] = ok('{"total":1,"files":[{"name":"a","path":"/Photo/a"}]}');
+    for (def entry in ['{"name":"..","path":"/photo"}', '{"name":"a","path":"/photo/a"}']) {
+        $replies[] = ok('{"total":1,"shares":[' + $entry + ']}');
+    }
+    def f as Fake init fake($replies);
+    def c as Client init session($f);
+    for (def entry in $bad) {
+        try {
+            files($c, "/photo");
+            missed();
+        } catch (e) {
+            testing.assertContains(messageOf($e), "the reply names ");
+        }
+    }
+    testing.assertEqual(files($c, "/photo")[0].path, "/Photo/a");
+    for (def i in 0..2) {
+        try {
+            shares($c);
+            missed();
+        } catch (e) {
+            testing.assertContains(messageOf($e), "the reply names ");
+        }
+    }
+    finish($f);
 }

@@ -34,7 +34,7 @@ Not in scope:
   one. Virtual Machine Manager uses a fixed version 1. `call` with version 0
   uses the host's newest.
 - **Request shape.** Every call is a form POST to `/webapi/<cgi>` with the
-  session id as `_sid` and the CSRF token as `X-SYNO-TOKEN`. An API whose
+  session id as `_sid` (uploads: see below) and the CSRF token as `X-SYNO-TOKEN`. An API whose
   `requestFormat` is `JSON` gets each parameter value JSON-encoded; a string
   that already parses as JSON is sent as is. The verbs mark what is always a
   string (names, passwords, tags, a Compose file) with `text`, so the user
@@ -45,6 +45,9 @@ Not in scope:
   image and project names are checked before DSM sees them. A CGI path from
   `SYNO.API.Info` that does not match the expected pattern, or contains `..`,
   is refused.
+- **Entries are checked too.** A listed file whose path is not its folder and
+  its name (the folder compared ignoring case), or a path or name the deck would
+  refuse from a caller, is a `SynologyError`: callers join both to local paths.
 - **Background tasks.** File Station delete, copy and move, and VMM create and
   power actions run as DSM tasks. The deck polls them (`withPollInterval`,
   1 s by default) until they finish or `withWaitTimeout` (1 hour by default)
@@ -54,7 +57,13 @@ Not in scope:
 - **Missing is not a failure in `exists` and `stat`.** DSM reports a missing
   path as code 408 inside a successful reply; the deck reads it from there.
 - **Downloads check the content type.** A refusal arrives as JSON in place of
-  the file, so `download` tells the two apart before returning bytes.
+  the file. `download` takes a JSON body for one only when it decodes to an
+  envelope with `success` false and an error code, so a stored `.json` file
+  comes back whatever type DSM sends it as.
+- **Uploads carry the session in the URL.** The upload APIs get `api`,
+  `version`, `method` and `_sid` in the query, so the session id can reach the
+  access log of DSM or of a reverse proxy. Whether DSM takes `_sid` as a form
+  field or a cookie there needs a check against a real host.
 - **2-step login.** `login` failing with DSM code 403 points to `loginOtp`;
   `loginOtp` with a device name asks for a trusted-device token, kept in
   `Client.deviceId` for later logins through `withDeviceId`.
@@ -94,8 +103,10 @@ Not in scope:
   `withCaCert` trusts it, `withInsecure` turns verification off (still
   encrypted, no longer authenticated).
 - Each request has an idle timeout (`withTimeout`, 30 s by default).
-- `download` refuses a reply over `maxBytes` (64 MiB with 0); `files` and
-  `shares` page at `PAGE_SIZE`.
+- `download` refuses a reply over `maxBytes` (64 MiB with 0); `files`,
+  `shares`, `sharePermissions` and `scheduledTasks` page at `PAGE_SIZE` and
+  stop with kind `"limit"` after `MAX_PAGES` (1000), so a host that keeps
+  reporting more cannot hold the call.
 - Strings a caller or host supplied are cut to 60 characters, with anything
   but printable ASCII replaced, before they appear in an error message, so a
   message stays one line and carries no terminal escape.

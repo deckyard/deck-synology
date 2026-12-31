@@ -30,8 +30,8 @@ try {
 }
 ```
 
-A download over its `maxBytes`, or a reply over its size cap, is kind `"limit"`
-(a plain `Error`). So are a request past its idle timeout and a background
+A download over its `maxBytes`, a reply over its size cap, or a listing of
+more than `MAX_PAGES` (1000) pages is kind `"limit"` (a plain `Error`). So are a request past its idle timeout and a background
 task past `withWaitTimeout` (`"timeout"`), a reply cut short (`"closed"`) and
 a cancelled task (`"cancelled"`). A host that cannot be reached (connection refused or reset,
 DNS, TLS) is a `net.NetError` (kind `"net"`), passed on unchanged: its

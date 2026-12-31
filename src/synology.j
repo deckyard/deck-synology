@@ -54,6 +54,9 @@ export def const DEFAULT_PORT as int init 5001;
 /** The most entries `files` and `shares` ask for per request. */
 export def const PAGE_SIZE as int init 1000;
 
+/** The most pages a listing fetches: a million entries at `PAGE_SIZE`. */
+export def const MAX_PAGES as int init 1000;
+
 /**
  * A connection to one DSM host. Build it with `client` and the `with*`
  * functions; `login` fills in the session.
@@ -776,13 +779,14 @@ func failWith(message as string, status as int, code as int) {
 # kinds every library shares stay as they are (a reached cap "limit", an idle
 # timeout "timeout", a reply cut short "closed", "cancelled"), anything else is
 # a SynologyError; the message is `synology: <what>: <cause>` either way.
-# A net.NetError never gets here: the callers pass kind "net" on first, as a
-# struct is not accepted where `Error` is declared.
-func failTransport(what as string, e as Error) {
-    if (lists.contains(["limit", "timeout", "closed", "cancelled"], $e.kind)) {
-        throw Error{kind: $e.kind, message: "synology: " + $what + ": " + $e.message};
+# A net.NetError never gets here: the callers pass kind "net" on first. It
+# takes the kind and message rather than the caught value, which may be a struct
+# of the `http` module or a plain Error.
+func failTransport(what as string, kind as string, message as string) {
+    if (lists.contains(["limit", "timeout", "closed", "cancelled"], $kind)) {
+        throw Error{kind: $kind, message: "synology: " + $what + ": " + $message};
     }
-    fail($what + ": " + $e.message);
+    fail($what + ": " + $message);
 }
 
 # How much of a string an error message repeats.
@@ -944,8 +948,12 @@ export func withInsecure(c as Client) as Client {
  * @param c {Client} the client
  * @param ms {int} milliseconds; 0 for the default, 30 s
  * @return {Client} the changed copy
+ * @throws {SynologyError} kind `"synology"` for a negative `ms`
  */
 export func withTimeout(c as Client, ms as int) as Client {
+    if ($ms < 0) {
+        fail("a timeout is 0 or more milliseconds, got " + convert.toString($ms));
+    }
     $c.timeoutMs = $ms;
     return $c;
 }
@@ -957,8 +965,12 @@ export func withTimeout(c as Client, ms as int) as Client {
  * @param c {Client} the client
  * @param n {int} retries, 0 for none
  * @return {Client} the changed copy
+ * @throws {SynologyError} kind `"synology"` for a negative `n`
  */
 export func withRetries(c as Client, n as int) as Client {
+    if ($n < 0) {
+        fail("retries are 0 or more, got " + convert.toString($n));
+    }
     $c.retries = $n;
     return $c;
 }
@@ -1164,7 +1176,7 @@ func postForm(c as Client, cgi as string, form as map of string to string, readO
         if ($e.kind == "net") {
             throw $e;
         }
-        failTransport($what, $e);
+        failTransport($what, $e.kind, $e.message);
     }
     if ($r.status < 200 or $r.status >= 300) {
         failWith($what + ": " + statusLine($r.status, $r.statusText), $r.status, 0);
@@ -1186,7 +1198,7 @@ func decodeReply(body as string, what as string) {
     } catch (e) {
         # nested past the decoder's cap: kind "limit"
         if ($e.kind == "limit") {
-            failTransport($what, $e);
+            failTransport($what, $e.kind, $e.message);
         }
         fail($what + ": the reply is not JSON");
     }
@@ -1781,16 +1793,45 @@ func nameOf(path as string) {
 }
 
 /**
+ * Refuse a path or name from a reply that a caller could not join to a folder
+ * of its own: the deck's checks for a caller's paths and names, applied to the
+ * host's.
+ *
+ * @param path {string} the entry's path
+ * @param name {string} the entry's name
+ * @throws {SynologyError} kind `"synology"` when the reply cannot be used
+ */
+func checkEntry(path as string, name as string) {
+    try {
+        checkPath($path);
+        checkName($name);
+    } catch (e) {
+        if ($e.kind != ERROR_KIND) {
+            throw $e;
+        }
+        fail("the reply names an unusable entry, path " + shown($path) + ", name " + shown($name));
+    }
+}
+
+/**
  * A File Station entry.
  *
  * @param d {json.Value} the reply
  * @param p {string} the entry's pointer
  * @return {File} the file
+ * @throws {SynologyError} kind `"synology"` when its path or name is unusable, or the path does not
+ *   end in the name
  */
 func fileFrom(d as json.Value, p as string) {
+    def path as string init field($d, $p + "/path");
+    def name as string init field($d, $p + "/name");
+    checkEntry($path, $name);
+    if (nameOf($path) != $name) {
+        fail("the reply names an entry " + shown($name) + " at the path " + shown($path));
+    }
     return File{
-        name: field($d, $p + "/name"),
-        path: field($d, $p + "/path"),
+        name: $name,
+        path: $path,
         isDir: flag($d, $p + "/isdir"),
         size: number($d, $p + "/additional/size"),
         modified: number($d, $p + "/additional/time/mtime")
@@ -1798,15 +1839,41 @@ func fileFrom(d as json.Value, p as string) {
 }
 
 /**
+ * Whether a paged listing goes on, and the end of one that would not stop.
+ *
+ * @param d {json.Value} the page's reply; its `total` counts the whole list
+ * @param got {int} the entries on the page
+ * @param offset {int} the entries read so far
+ * @param pages {int} the pages read so far
+ * @param what {string} the request, for the error message
+ * @return {bool} true when there is another page to ask for
+ * @throws {Error} kind `"limit"` when that would be more than `MAX_PAGES`
+ */
+func morePages(d as json.Value, got as int, offset as int, pages as int, what as string) {
+    if ($got == 0 or $offset >= number($d, "/total")) {
+        return false;
+    }
+    if ($pages >= MAX_PAGES) {
+        throw Error{
+            kind: "limit",
+            message: "synology: " + $what + ": more than " + convert.toString(MAX_PAGES) + " pages"
+        };
+    }
+    return true;
+}
+
+/**
  * The shared folders the account can see.
  *
  * @param c {Client} the client
  * @return {list of Share} the shares
- * @throws {SynologyError} kind `"synology"` as `call`
+ * @throws {SynologyError} kind `"synology"` as `call`, or when the reply names an unusable entry
+ * @throws {Error} kind `"limit"` for more than `MAX_PAGES` pages
  */
 export func shares(c as Client) as list of Share {
     def out as list of Share init [];
     def offset as int init 0;
+    def pages as int init 0;
     def more as bool init true;
     while ($more) {
         def d as json.Value init request(
@@ -1823,9 +1890,15 @@ export func shares(c as Client) as list of Share {
             true);
         def page as list of string init items($d, "/shares");
         for (def p in $page) {
+            def path as string init field($d, $p + "/path");
+            def name as string init field($d, $p + "/name");
+            checkEntry($path, $name);
+            if (strings.lastIndexOf($path, "/") != 0) {
+                fail("the reply names a share at the path " + shown($path));
+            }
             $out[] = Share{
-                name: field($d, $p + "/name"),
-                path: field($d, $p + "/path"),
+                name: $name,
+                path: $path,
                 realPath: field($d, $p + "/additional/real_path"),
                 free: number($d, $p + "/additional/volume_status/freespace"),
                 total: number($d, $p + "/additional/volume_status/totalspace"),
@@ -1833,7 +1906,8 @@ export func shares(c as Client) as list of Share {
             };
         }
         $offset = $offset + len($page);
-        $more = len($page) > 0 and $offset < number($d, "/total");
+        $pages = $pages + 1;
+        $more = morePages($d, len($page), $offset, $pages, "SYNO.FileStation.List list_share");
     }
     return $out;
 }
@@ -1844,7 +1918,9 @@ export func shares(c as Client) as list of Share {
  * @param c {Client} the client
  * @param folder {string} e.g. `/photo/2024`
  * @return {list of File} the entries
- * @throws {SynologyError} kind `"synology"` on a bad path, a missing folder or as `call`
+ * @throws {SynologyError} kind `"synology"` on a bad path, a missing folder, a reply that names an
+ *   entry outside the folder, or as `call`
+ * @throws {Error} kind `"limit"` for more than `MAX_PAGES` pages
  * @example
  *   for (def f in synology.files($c, "/photo")) {
  *       io.printf("%s\n", $f.path);
@@ -1854,6 +1930,7 @@ export func files(c as Client, folder as string) as list of File {
     def path as string init checkPath($folder);
     def out as list of File init [];
     def offset as int init 0;
+    def pages as int init 0;
     def more as bool init true;
     while ($more) {
         def d as json.Value init request(
@@ -1872,10 +1949,16 @@ export func files(c as Client, folder as string) as list of File {
             true);
         def page as list of string init items($d, "/files");
         for (def p in $page) {
-            $out[] = fileFrom($d, $p);
+            def entry as File init fileFrom($d, $p);
+            # share names ignore case, so the host may spell the folder its way
+            if (strings.lower(parentOf($entry.path)) != strings.lower($path)) {
+                fail("the reply names " + shown($entry.path) + " as an entry of " + shown($path));
+            }
+            $out[] = $entry;
         }
         $offset = $offset + len($page);
-        $more = len($page) > 0 and $offset < number($d, "/total");
+        $pages = $pages + 1;
+        $more = morePages($d, len($page), $offset, $pages, "SYNO.FileStation.List list");
     }
     return $out;
 }
@@ -2243,7 +2326,7 @@ func postParts(
         if ($e.kind == "net") {
             throw $e;
         }
-        failTransport($what, $e);
+        failTransport($what, $e.kind, $e.message);
     }
     if ($r.status < 200 or $r.status >= 300) {
         failWith($what + ": " + statusLine($r.status, $r.statusText), $r.status, 0);
@@ -2281,6 +2364,10 @@ export func download(c as Client, path as string, maxBytes as int) as bytes {
     $headers["Accept"] = "*/*";
     $headers["Content-Type"] = "application/x-www-form-urlencoded";
     def what as string init $api + " download";
+    def most as int init $maxBytes;
+    if ($most < 0) {
+        $most = math.MAX_INT;
+    }
     def r as http.BytesResponse;
     try {
         $r = http.sendBytes(
@@ -2288,27 +2375,52 @@ export func download(c as Client, path as string, maxBytes as int) as bytes {
             $c.url + "/webapi/" + $spec.path,
             $headers,
             encoding.encode("utf-8", uri.buildQuery($form)),
-            httpOptions(idleMs($c), $maxBytes, $c.tls));
+            httpOptions(idleMs($c), $most, $c.tls));
     } catch (e) {
         # a transport failure goes on as the net.NetError it is, fields intact
         if ($e.kind == "net") {
             throw $e;
         }
-        failTransport($what, $e);
+        failTransport($what, $e.kind, $e.message);
     }
     if ($r.status < 200 or $r.status >= 300) {
         failWith($what + ": " + statusLine($r.status, $r.statusText), $r.status, 0);
     }
-    # A refusal comes as a JSON reply instead of the file.
+    # A refusal comes as a JSON reply instead of the file; a stored file can be
+    # JSON too.
     def contentType as string init "";
     if (maps.has($r.headers, "content-type")) {
         $contentType = strings.lower($r.headers["content-type"]);
     }
     if (strings.startsWith($contentType, "application/json")) {
-        def doc as json.Value init decodeReply(textResponse($r, $what).body, $what);
-        dataOf($doc, $api, $what);
+        failIfRefused($r.body, $api, $what);
     }
     return $r.body;
+}
+
+/**
+ * Throw the refusal a JSON body holds: an envelope with `success` false and an
+ * error code. Any other body is a file's content.
+ *
+ * @param body {bytes} the body
+ * @param api {string} the API, which decides what its codes mean
+ * @param what {string} the request, for the error message
+ * @throws {SynologyError} kind `"synology"` when it is a refusal
+ */
+func failIfRefused(body as bytes, api as string, what as string) {
+    def doc as json.Value;
+    try {
+        $doc = json.decode(encoding.decode("utf-8", $body));
+    } catch (e) {
+        if ($e.kind == "cancelled") {
+            throw $e;
+        }
+        # not a reply of DSM's: a refusal is short UTF-8 JSON
+        return;
+    }
+    if (kindAt($doc, "/success") == "bool" and kindAt($doc, "/error/code") == "int") {
+        dataOf($doc, $api, $what);
+    }
 }
 
 # The version of the Virtual Machine Manager APIs the deck was written for.
@@ -3206,6 +3318,7 @@ func principalType(kind as string) {
  * @param kind {string} `user` for local users, `group` for local groups
  * @return {list of SharePermission} every user or group, with its access
  * @throws {SynologyError} kind `"synology"` as `call`
+ * @throws {Error} kind `"limit"` for more than `MAX_PAGES` pages
  */
 export func sharePermissions(
     c as Client,
@@ -3213,6 +3326,7 @@ export func sharePermissions(
     kind as string) as list of SharePermission {
     def out as list of SharePermission init [];
     def offset as int init 0;
+    def pages as int init 0;
     def more as bool init true;
     while ($more) {
         def params as map of string to string init {
@@ -3240,7 +3354,8 @@ export func sharePermissions(
             };
         }
         $offset = $offset + len($page);
-        $more = len($page) > 0 and $offset < number($d, "/total");
+        $pages = $pages + 1;
+        $more = morePages($d, len($page), $offset, $pages, "SYNO.Core.Share.Permission list");
     }
     return $out;
 }
@@ -3744,10 +3859,12 @@ export func setService(c as Client, service as string, enabled as bool) as null 
  * @param c {Client} the client
  * @return {list of ScheduledTask} the tasks
  * @throws {SynologyError} kind `"synology"` as `call`
+ * @throws {Error} kind `"limit"` for more than `MAX_PAGES` pages
  */
 export func scheduledTasks(c as Client) as list of ScheduledTask {
     def out as list of ScheduledTask init [];
     def offset as int init 0;
+    def pages as int init 0;
     def more as bool init true;
     while ($more) {
         def params as map of string to string init {
@@ -3770,7 +3887,8 @@ export func scheduledTasks(c as Client) as list of ScheduledTask {
             };
         }
         $offset = $offset + len($page);
-        $more = len($page) > 0 and $offset < number($d, "/total");
+        $pages = $pages + 1;
+        $more = morePages($d, len($page), $offset, $pages, "SYNO.Core.TaskScheduler list");
     }
     return $out;
 }

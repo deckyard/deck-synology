@@ -14,7 +14,9 @@ for (def f in synology.files($c, "/photo/2024")) {
 }
 ```
 
-`files` lists one folder, folders first, by name, and fetches every page.
+`files` lists one folder, folders first, by name, and fetches every page,
+up to a million entries. An entry whose path or name could lead out of the
+folder is an error.
 `stat` describes one path; `exists` says whether it is there:
 
 ```jennifer
@@ -53,4 +55,5 @@ fs.writeBytes("restored.sql.gz", $data);
 
 `upload` creates missing folders. Both hold the whole file in memory.
 `download` refuses a reply larger than its limit, 64 MiB with 0, with an
-error of kind `"limit"`; pass a larger one for big files. A folder downloads as a zip archive.
+error of kind `"limit"`; pass a larger one for big files, or a
+negative one for no limit. A folder downloads as a zip archive.
